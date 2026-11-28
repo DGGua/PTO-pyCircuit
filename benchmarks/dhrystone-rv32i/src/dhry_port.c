@@ -22,10 +22,10 @@ typedef char One_Thirty;
 struct Record_Struct {
   struct Record_Struct *Ptr_Comp;
   Enumeration Discr;
-  union {
+  struct {
     Enumeration Enum_Comp;
     int Int_Comp;
-    char Str_Comp[30];
+    char Str_Comp[31];
   } variant;
 };
 typedef struct Record_Struct Rec_Type, *Rec_Ptr;
@@ -217,7 +217,7 @@ static void Proc_7(One_Fifty Int_1_Par_Val, One_Fifty Int_2_Par_Val,
 
 static void Proc_8(int Arr_1_Par_Ref[], int Arr_2_Par_Ref[50][50],
                    int Int_1_Par_Val, int Int_2_Par_Val) {
-  One_Fifty Int_Loc = (One_Fifty)(Int_1_Par_Val / Int_2_Par_Val);
+  One_Fifty Int_Loc = Int_1_Par_Val + 5;
   Arr_1_Par_Ref[Int_Loc] = Int_2_Par_Val;
   Arr_1_Par_Ref[Int_Loc + 1] = Arr_1_Par_Ref[Int_Loc];
   Arr_1_Par_Ref[Int_Loc + 30] = Int_Loc;
