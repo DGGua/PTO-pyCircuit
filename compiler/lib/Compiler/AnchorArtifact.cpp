@@ -1081,7 +1081,7 @@ FailureOr<OwningOpRef<mlir::ModuleOp>> refineVerifiedAnchor(
   bool stateful = false;
   (*anchor.package)->walk(
       [&](acir::LogicalStateOpInterface) { stateful = true; });
-  if (stateful) limits.maxWorkUnits = 1024 * 1024;
+  if (stateful) limits.maxWorkUnits = uint64_t{1} << 30;
   auto candidate = acir::detail::refineRoutedHardware(*anchor.package, limits);
   if (failed(candidate)) return failure();
   Builder builder((*anchor.package).getContext());

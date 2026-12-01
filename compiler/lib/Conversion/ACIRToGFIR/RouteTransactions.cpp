@@ -8507,7 +8507,7 @@ public:
       return;
     }
     ac::HardwareSourceCheckLimits limits;
-    limits.maxWorkUnits = 1024 * 1024;
+    limits.maxWorkUnits = uint64_t{1} << 30;
     SourceCheckBudget budget(limits);
     auto prepared = detail::prepareTransactionLowering(input, analysis, budget);
     if (failed(prepared)) { signalPassFailure(); return; }

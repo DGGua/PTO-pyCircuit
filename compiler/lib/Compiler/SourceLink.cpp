@@ -93,7 +93,7 @@ public:
       }
     }
     ac::HardwareSourceCheckLimits limits;
-    limits.maxWorkUnits = 1024 * 1024;
+    limits.maxWorkUnits = uint64_t{1} << 30;
     ac::detail::SourceCheckBudget budget(limits);
     budget.setPhase("uninstantiated source templates");
     ac::HardwareAnalysis hardware(package);

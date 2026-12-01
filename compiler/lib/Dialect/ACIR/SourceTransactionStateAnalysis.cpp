@@ -174,7 +174,7 @@ public:
   }
 
 private:
-  static constexpr uint64_t maxWork = 1024 * 1024;
+  static constexpr uint64_t maxWork = uint64_t{1} << 30;
   uint64_t work = 0;
   StringRef phase = "raw preflight";
   bool exhausted = false;
