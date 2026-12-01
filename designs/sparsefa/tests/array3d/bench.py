@@ -11129,6 +11129,3 @@ def Array3DSystem():
                 command.index,
                 1,
             )
-
-    tick()
-    drive()

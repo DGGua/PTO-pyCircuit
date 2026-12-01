@@ -3380,6 +3380,3 @@ def ArraySystem():
             ac.log(
                 "info", "array_action", cycle, command.op, command.tag, command.index
             )
-
-    tick()
-    drive()

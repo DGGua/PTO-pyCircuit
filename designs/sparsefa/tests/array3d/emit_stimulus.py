@@ -130,9 +130,6 @@ def render(cases):
         "            completed = completed + 1",
         '            ac.log("info", "array3d_action", cycle, 3, command.action, result.tag, command.index, 1)',
         "",
-        "    tick()",
-        "    drive()",
-        "",
     ]
     return "\n".join(lines)
 
