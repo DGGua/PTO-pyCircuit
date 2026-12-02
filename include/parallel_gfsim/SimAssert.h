@@ -52,6 +52,8 @@ private:
 
 } // namespace parallel_gfsim
 
+// Build the message stream only on failure.
 #define PARALLEL_GFSIM_ASSERT(condition) \
-    ::parallel_gfsim::AssertStream(static_cast<bool>(condition), #condition, \
+    if (static_cast<bool>(condition)) {} else \
+    ::parallel_gfsim::AssertStream(false, #condition, \
                           __FILE__, __LINE__, __func__)
