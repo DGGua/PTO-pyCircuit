@@ -45,10 +45,16 @@ bool SimExecutionPlan::AssignQueue(SimObj* queue, const SimModule* producer,
     return true;
 }
 
-SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, ThreadFactory launch)
-    : system_(system), plan_(std::move(plan))
+SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, bool dynamic,
+                         ThreadFactory launch)
+    : system_(system), plan_(std::move(plan)), dynamic_(dynamic)
 {
     if (!launch) launch = [](std::function<void()> run) { return std::thread(run); };
+    if (dynamic_) {
+        for (const auto& tasks : plan_.workers) {
+            tasks_.insert(tasks_.end(), tasks.begin(), tasks.end());
+        }
+    }
     threads_.reserve(plan_.workers.size());
     try {
         for (std::size_t i = 0; i < plan_.workers.size(); ++i) {
@@ -78,6 +84,7 @@ void SimExecutor::Execute(SimPhase phase)
     phase_ = phase;
     exception_ = nullptr;
     remaining_ = threads_.size();
+    if (dynamic_) next_.store(0, std::memory_order_relaxed);
     ++batch_;
     ready_.notify_all();
     done_.wait(lock, [this] { return remaining_ == 0; });
@@ -96,7 +103,7 @@ void SimExecutor::Worker(std::size_t index)
         lock.unlock();
         std::exception_ptr failure;
         try {
-            for (const auto& task : plan_.workers[index]) {
+            const auto run = [&](const SimExecutionPlan::Task& task) {
                 SimTaskScope scope(system_, phase, task.id);
                 if (phase == SimPhase::Work) task.root->Work();
                 else {
@@ -105,6 +112,13 @@ void SimExecutor::Worker(std::size_t index)
                     for (SimObj* queue : task.queues) queue->Xfer();
                     task.root->Xfer();
                 }
+            };
+            if (dynamic_) {
+                for (std::size_t task = next_.fetch_add(1); task < tasks_.size();
+                     task = next_.fetch_add(1))
+                    run(tasks_[task]);
+            } else {
+                for (const auto& task : plan_.workers[index]) run(task);
             }
         } catch (...) {
             failure = std::current_exception();

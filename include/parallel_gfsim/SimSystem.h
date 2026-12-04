@@ -111,6 +111,7 @@ public:
     // Configure before Build starts. A split is opt-in even with one worker.
     void SetWorkerCount(std::size_t count);
     void SetParallelChildren(SimModule* parent);
+    void SetDynamicScheduling(bool enabled);
     void AddModule(std::shared_ptr<SimObj> module);
     void Build();
     void Step();
@@ -157,6 +158,7 @@ private:
     bool stepping_ = false;
     bool failed_ = false;
     std::size_t workerCount_ = 1;
+    bool dynamicScheduling_ = false;
     SimModule* parallelParent_ = nullptr;
     std::mutex terminationMutex_;
     bool pendingTermination_ = false;

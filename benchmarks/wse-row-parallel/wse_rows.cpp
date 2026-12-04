@@ -18,14 +18,15 @@ using Queue = SimQueue<std::uint32_t>;
 
 namespace {
 
-constexpr std::uint32_t kBankWords = 16384; // 64 KiB local SRAM per node
+// Per-node local SRAM; --bank overrides the default 16384 words (64 KiB).
+std::uint32_t gBankWords = 16384;
 
 class Node final : public SimModule {
 public:
     Node(std::string name, std::uint32_t work, std::uint32_t seed)
-        : SimModule(std::move(name)), work_(work), bank_(kBankWords)
+        : SimModule(std::move(name)), work_(work), bank_(gBankWords)
     {
-        for (std::uint32_t i = 0; i < kBankWords; ++i) bank_[i] = seed * 2654435761u + i;
+        for (std::uint32_t i = 0; i < gBankWords; ++i) bank_[i] = seed * 2654435761u + i;
         acc_ = seed;
     }
     void Connect(Queue* west, Queue* north, Queue* east, Queue* south)
@@ -47,7 +48,7 @@ public:
             const std::uint32_t x = w * 1664525u + a + k;
             a = ((a << 5) | (a >> 27)) ^ x;
             w = x;
-            p = (p + 1) & (kBankWords - 1);
+            p = (p + 1) & (gBankWords - 1);
         }
         ptr_ = p;
         next_ = a;
@@ -116,11 +117,14 @@ private:
 
 class Mesh final : public SimModule {
 public:
-    Mesh(SimSystem* sys, std::size_t rows, std::size_t cols, std::uint32_t work)
+    Mesh(SimSystem* sys, std::size_t rows, std::size_t cols, std::uint32_t work,
+         std::uint32_t skew)
         : SimModule("mesh", sys), rows_(rows), cols_(cols)
     {
         for (std::size_t r = 0; r < rows; ++r) {
-            rowMods_.push_back(std::make_shared<Row>("r" + std::to_string(r), cols, work,
+            // Odd rows carry `skew` times the work of even rows.
+            const std::uint32_t rowWork = (r % 2 == 1) ? work * skew : work;
+            rowMods_.push_back(std::make_shared<Row>("r" + std::to_string(r), cols, rowWork,
                                                      static_cast<std::uint32_t>(r)));
         }
     }
@@ -176,13 +180,20 @@ int main(int argc, char** argv)
     const auto work = static_cast<std::uint32_t>(Arg(argc, argv, "--work", 64));
     const std::uint64_t cycles = Arg(argc, argv, "--cycles", 10000);
     const std::size_t workers = Arg(argc, argv, "--workers", 1);
+    const auto skew = static_cast<std::uint32_t>(Arg(argc, argv, "--skew", 1));
+    gBankWords = static_cast<std::uint32_t>(Arg(argc, argv, "--bank", 16384));
+    bool dynamic = false;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--sched") == 0)
+            dynamic = std::strcmp(argv[i + 1], "dynamic") == 0;
 
     SimSystem sys;
-    auto mesh = std::make_shared<Mesh>(&sys, rows, cols, work);
+    auto mesh = std::make_shared<Mesh>(&sys, rows, cols, work, skew);
     sys.AddModule(mesh);
     if (workers > 1) {
         sys.SetWorkerCount(workers);
         sys.SetParallelChildren(mesh.get());
+        sys.SetDynamicScheduling(dynamic);
     }
     sys.Build();
     for (std::uint64_t i = 0; i < cycles / 10 + 1; ++i) sys.Step(); // warm-up
@@ -190,8 +201,10 @@ int main(int argc, char** argv)
     for (std::uint64_t i = 0; i < cycles; ++i) sys.Step();
     const auto t1 = std::chrono::steady_clock::now();
     const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / cycles;
-    std::printf("rows=%zu cols=%zu work=%u workers=%zu ns_per_cycle=%.1f digest=%016llx",
-                rows, cols, work, workers, ns, static_cast<unsigned long long>(mesh->Digest()));
+    std::printf("rows=%zu cols=%zu work=%u skew=%u workers=%zu sched=%s "
+                "ns_per_cycle=%.1f digest=%016llx",
+                rows, cols, work, skew, workers, dynamic ? "dynamic" : "static", ns,
+                static_cast<unsigned long long>(mesh->Digest()));
     std::putchar(10);
     return 0;
 }

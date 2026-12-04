@@ -31,6 +31,12 @@ void SimSystem::SetParallelChildren(SimModule* parent)
     parallelParent_ = parent;
 }
 
+void SimSystem::SetDynamicScheduling(bool enabled)
+{
+    if (buildAttempted_) throw std::logic_error("scheduling is frozen after Build starts");
+    dynamicScheduling_ = enabled;
+}
+
 bool SimSystem::ExecuteChildren(SimModule* parent, bool work)
 {
     if (parent != parallelParent_ || !executor_) return false;
@@ -215,7 +221,7 @@ void SimSystem::Build()
                     delegatedQueues_.insert(queue);
                 }
             }
-            executor_.reset(new SimExecutor(this, std::move(plan)));
+            executor_.reset(new SimExecutor(this, std::move(plan), dynamicScheduling_));
         }
     } catch (...) {
         delegatedQueues_.clear();

@@ -1,6 +1,7 @@
 #pragma once
 
 // Internal execution machinery; not part of the public model API.
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -51,7 +52,9 @@ class SimExecutor {
 public:
     // Injectable launcher is internal and permits deterministic failure testing.
     using ThreadFactory = std::function<std::thread(std::function<void()>)>;
-    SimExecutor(SimSystem* system, SimExecutionPlan plan,
+    // Dynamic scheduling pulls ready tasks from one shared pool instead of a
+    // fixed per-worker list.
+    SimExecutor(SimSystem* system, SimExecutionPlan plan, bool dynamic = false,
                 ThreadFactory launch = ThreadFactory());
     ~SimExecutor();
     void Execute(SimPhase phase);
@@ -61,6 +64,9 @@ private:
 
     SimSystem* system_;
     const SimExecutionPlan plan_;
+    const bool dynamic_;
+    std::vector<SimExecutionPlan::Task> tasks_;
+    std::atomic<std::size_t> next_{0};
     std::mutex mutex_;
     std::condition_variable ready_;
     std::condition_variable done_;
