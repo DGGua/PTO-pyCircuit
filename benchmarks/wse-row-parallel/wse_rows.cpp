@@ -165,6 +165,74 @@ private:
     std::size_t rows_, cols_;
     std::vector<std::shared_ptr<Row>> rowMods_;
 };
+// Flat mesh: every node is a direct child of the split parent, so each node is
+// one parallel task instead of one row.
+class FlatMesh final : public SimModule {
+public:
+    FlatMesh(SimSystem* sys, std::size_t rows, std::size_t cols, std::uint32_t work,
+             std::uint32_t skew)
+        : SimModule("mesh", sys), rows_(rows), cols_(cols)
+    {
+        for (std::size_t r = 0; r < rows; ++r) {
+            const std::uint32_t nodeWork = (r % 2 == 1) ? work * skew : work;
+            for (std::size_t c = 0; c < cols; ++c) {
+                nodes_.push_back(std::make_shared<Node>(
+                    "n" + std::to_string(r) + "_" + std::to_string(c), nodeWork,
+                    static_cast<std::uint32_t>(r * 1000u + c)));
+            }
+        }
+    }
+    void Build() override
+    {
+        const std::size_t eastCount = gNoNoc ? 0 : rows_ * (cols_ - 1);
+        const std::size_t southCount = gNoNoc ? 0 : (rows_ - 1) * cols_;
+        SetObjectCapacity(nodes_.size() + eastCount + southCount);
+        for (std::size_t r = 0; r < rows_; ++r) {
+            for (std::size_t c = 0; c + 1 < cols_ && !gNoNoc; ++c) {
+                east_.push_back(AddInnerQueue(std::make_shared<Queue>(
+                    "e" + std::to_string(r) + "_" + std::to_string(c))));
+            }
+        }
+        for (std::size_t r = 0; r + 1 < rows_ && !gNoNoc; ++r) {
+            for (std::size_t c = 0; c < cols_; ++c) {
+                south_.push_back(AddInnerQueue(std::make_shared<Queue>(
+                    "s" + std::to_string(r) + "_" + std::to_string(c))));
+            }
+        }
+        for (std::size_t r = 0; r < rows_; ++r) {
+            for (std::size_t c = 0; c < cols_; ++c) {
+                Node& node = *nodes_[r * cols_ + c];
+                Queue* west = (!gNoNoc && c > 0) ? east_[r * (cols_ - 1) + c - 1] : nullptr;
+                Queue* east = (!gNoNoc && c + 1 < cols_) ? east_[r * (cols_ - 1) + c] : nullptr;
+                Queue* north = (!gNoNoc && r > 0) ? south_[(r - 1) * cols_ + c] : nullptr;
+                Queue* south = (!gNoNoc && r + 1 < rows_) ? south_[r * cols_ + c] : nullptr;
+                node.Connect(west, north, east, south);
+            }
+        }
+        for (auto& node : nodes_) AddSubmodule(node);
+        BuildChildren();
+        BuildInnerQueues();
+    }
+    void Work() override { WorkChildren(); }
+    void Xfer() override
+    {
+        AdvanceInnerQueues();
+        XferChildren();
+    }
+    void Reset() override {}
+    void ReportStat() override {}
+    std::uint64_t Digest() const
+    {
+        std::uint64_t h = 0;
+        for (const auto& node : nodes_) h = h * 31 + node->Digest();
+        return h;
+    }
+
+private:
+    std::size_t rows_, cols_;
+    std::vector<std::shared_ptr<Node>> nodes_;
+    std::vector<Queue*> east_, south_;
+};
 
 unsigned long Arg(int argc, char** argv, const char* key, unsigned long dflt)
 {
@@ -184,15 +252,23 @@ int main(int argc, char** argv)
     const std::size_t workers = Arg(argc, argv, "--workers", 1);
     const auto skew = static_cast<std::uint32_t>(Arg(argc, argv, "--skew", 1));
     gBankWords = static_cast<std::uint32_t>(Arg(argc, argv, "--bank", 16384));
-    for (int i = 1; i + 1 < argc; ++i)
+    for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--no-noc") == 0) gNoNoc = true;
     bool dynamic = false;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--sched") == 0)
             dynamic = std::strcmp(argv[i + 1], "dynamic") == 0;
 
+    bool flat = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--flat") == 0) flat = true;
+
     SimSystem sys;
-    auto mesh = std::make_shared<Mesh>(&sys, rows, cols, work, skew);
+    std::shared_ptr<SimModule> mesh =
+        flat ? std::static_pointer_cast<SimModule>(
+                   std::make_shared<FlatMesh>(&sys, rows, cols, work, skew))
+             : std::static_pointer_cast<SimModule>(
+                   std::make_shared<Mesh>(&sys, rows, cols, work, skew));
     sys.AddModule(mesh);
     if (workers > 1) {
         sys.SetWorkerCount(workers);
@@ -206,9 +282,12 @@ int main(int argc, char** argv)
     const auto t1 = std::chrono::steady_clock::now();
     const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / cycles;
     std::printf("rows=%zu cols=%zu work=%u skew=%u workers=%zu sched=%s "
-                "ns_per_cycle=%.1f digest=%016llx",
+                "ns_per_cycle=%.1f tasks=%s digest=%016llx",
                 rows, cols, work, skew, workers, dynamic ? "dynamic" : "static", ns,
-                static_cast<unsigned long long>(mesh->Digest()));
+                flat ? "node" : "row",
+                static_cast<unsigned long long>(
+                    flat ? static_cast<FlatMesh&>(*mesh).Digest()
+                         : static_cast<Mesh&>(*mesh).Digest()));
     std::putchar(10);
     return 0;
 }
