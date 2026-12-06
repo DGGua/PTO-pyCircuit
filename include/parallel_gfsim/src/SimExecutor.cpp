@@ -54,6 +54,10 @@ SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, bool dynamic,
         for (const auto& tasks : plan_.workers) {
             tasks_.insert(tasks_.end(), tasks.begin(), tasks.end());
         }
+        // Pull order follows the natural task order, not the static grouping.
+        std::sort(tasks_.begin(), tasks_.end(),
+                  [](const SimExecutionPlan::Task& left,
+                     const SimExecutionPlan::Task& right) { return left.id < right.id; });
     }
     threads_.reserve(plan_.workers.size());
     try {

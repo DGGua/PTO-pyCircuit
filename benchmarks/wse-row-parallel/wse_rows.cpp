@@ -20,6 +20,8 @@ namespace {
 
 // Per-node local SRAM; --bank overrides the default 16384 words (64 KiB).
 std::uint32_t gBankWords = 16384;
+// --no-noc removes inter-node queues to isolate memory-bandwidth effects.
+bool gNoNoc = false;
 
 class Node final : public SimModule {
 public:
@@ -87,9 +89,9 @@ public:
     }
     void Build() override
     {
-        SetObjectCapacity(cols_ + (cols_ - 1));
+        SetObjectCapacity(cols_ + (gNoNoc ? 0 : cols_ - 1));
         std::vector<Queue*> east;
-        for (std::size_t c = 0; c + 1 < cols_; ++c) {
+        for (std::size_t c = 0; c + 1 < cols_ && !gNoNoc; ++c) {
             east.push_back(AddInnerQueue(std::make_shared<Queue>("e" + std::to_string(c))));
         }
         for (std::size_t c = 0; c < cols_; ++c) {
@@ -130,8 +132,8 @@ public:
     }
     void Build() override
     {
-        SetObjectCapacity(rows_ + (rows_ - 1) * cols_);
-        for (std::size_t r = 0; r + 1 < rows_; ++r) {
+        SetObjectCapacity(rows_ + (gNoNoc ? 0 : (rows_ - 1) * cols_));
+        for (std::size_t r = 0; r + 1 < rows_ && !gNoNoc; ++r) {
             for (std::size_t c = 0; c < cols_; ++c) {
                 Queue* q = AddInnerQueue(std::make_shared<Queue>(
                     "s" + std::to_string(r) + "_" + std::to_string(c)));
@@ -182,6 +184,8 @@ int main(int argc, char** argv)
     const std::size_t workers = Arg(argc, argv, "--workers", 1);
     const auto skew = static_cast<std::uint32_t>(Arg(argc, argv, "--skew", 1));
     gBankWords = static_cast<std::uint32_t>(Arg(argc, argv, "--bank", 16384));
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--no-noc") == 0) gNoNoc = true;
     bool dynamic = false;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--sched") == 0)

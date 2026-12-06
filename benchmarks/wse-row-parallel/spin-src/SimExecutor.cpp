@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <utility>
+
 #include "parallel_gfsim/SimModule.h"
 
 namespace parallel_gfsim {
 namespace {
 thread_local SimTaskContext context = {nullptr, SimPhase::Work, 0};
-}
+inline void Relax() { __builtin_ia32_pause(); }
+} // namespace
 
 const SimTaskContext& CurrentSimTask() { return context; }
 
@@ -17,6 +19,7 @@ SimTaskScope::SimTaskScope(SimSystem* system, SimPhase phase, std::size_t task)
 {
     context = SimTaskContext{system, phase, task};
 }
+
 SimTaskScope::~SimTaskScope() { context = previous_; }
 
 SimExecutionPlan::SimExecutionPlan(SimModule* split, std::size_t count)
@@ -46,10 +49,16 @@ bool SimExecutionPlan::AssignQueue(SimObj* queue, const SimModule* producer,
     return true;
 }
 
-SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, ThreadFactory launch)
-    : system_(system), plan_(std::move(plan))
+SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, bool dynamic,
+                         ThreadFactory launch)
+    : system_(system), plan_(std::move(plan)), dynamic_(dynamic)
 {
     if (!launch) launch = [](std::function<void()> run) { return std::thread(run); };
+    if (dynamic_) {
+        for (const auto& tasks : plan_.workers) {
+            tasks_.insert(tasks_.end(), tasks.begin(), tasks.end());
+        }
+    }
     threads_.reserve(plan_.workers.size());
     try {
         for (std::size_t i = 0; i < plan_.workers.size(); ++i) {
@@ -63,24 +72,25 @@ SimExecutor::SimExecutor(SimSystem* system, SimExecutionPlan plan, ThreadFactory
 
 SimExecutor::~SimExecutor() { Stop(); }
 
-namespace {
-inline void Relax() { __builtin_ia32_pause(); }
-}
-
-// Spin-wait variant: workers never sleep between phases.
 void SimExecutor::Stop()
 {
-    std::atomic_ref<bool>(stopping_).store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::atomic_ref<bool>(stopping_).store(true, std::memory_order_release);
+    }
     for (auto& thread : threads_) if (thread.joinable()) thread.join();
 }
 
+// Spin variant: workers never sleep between phases.
 void SimExecutor::Execute(SimPhase phase)
 {
     phase_ = phase;
     exception_ = nullptr;
-    std::atomic_ref<std::size_t>(remaining_).store(threads_.size(), std::memory_order_relaxed);
+    remaining_ = threads_.size();
+    if (dynamic_) next_.store(0, std::memory_order_relaxed);
     std::atomic_ref<std::size_t>(batch_).fetch_add(1, std::memory_order_release);
-    while (std::atomic_ref<std::size_t>(remaining_).load(std::memory_order_acquire) != 0) Relax();
+    while (std::atomic_ref<std::size_t>(remaining_).load(std::memory_order_acquire) != 0)
+        Relax();
     if (exception_) std::rethrow_exception(exception_);
 }
 
@@ -88,8 +98,9 @@ void SimExecutor::Worker(std::size_t index)
 {
     std::size_t observed = 0;
     for (;;) {
-        std::size_t batch;
-        while ((batch = std::atomic_ref<std::size_t>(batch_).load(std::memory_order_acquire)) == observed) {
+        std::size_t batch = 0;
+        while ((batch = std::atomic_ref<std::size_t>(batch_).load(
+                    std::memory_order_acquire)) == observed) {
             if (std::atomic_ref<bool>(stopping_).load(std::memory_order_acquire)) return;
             Relax();
         }
@@ -97,13 +108,21 @@ void SimExecutor::Worker(std::size_t index)
         const SimPhase phase = phase_;
         std::exception_ptr failure;
         try {
-            for (const auto& task : plan_.workers[index]) {
+            const auto run = [&](const SimExecutionPlan::Task& task) {
                 SimTaskScope scope(system_, phase, task.id);
-                if (phase == SimPhase::Work) task.root->Work();
-                else {
+                if (phase == SimPhase::Work) {
+                    task.root->Work();
+                } else {
                     for (SimObj* queue : task.queues) queue->Xfer();
                     task.root->Xfer();
                 }
+            };
+            if (dynamic_) {
+                for (std::size_t task = next_.fetch_add(1); task < tasks_.size();
+                     task = next_.fetch_add(1))
+                    run(tasks_[task]);
+            } else {
+                for (const auto& task : plan_.workers[index]) run(task);
             }
         } catch (...) {
             failure = std::current_exception();
@@ -115,5 +134,4 @@ void SimExecutor::Worker(std::size_t index)
         std::atomic_ref<std::size_t>(remaining_).fetch_sub(1, std::memory_order_acq_rel);
     }
 }
-
 } // namespace parallel_gfsim
