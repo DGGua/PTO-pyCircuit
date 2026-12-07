@@ -6,7 +6,9 @@
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/StringRef.h"
+#include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <limits>
 
 namespace acir::ac::detail {
@@ -15,7 +17,11 @@ namespace acir::ac::detail {
 class SourceCheckBudget {
 public:
   explicit SourceCheckBudget(HardwareSourceCheckLimits limits)
-      : limit(limits.maxWorkUnits) {}
+      : limit(limits.maxWorkUnits) {
+    if (const char *overrideBudget = ::getenv("PYC_SOURCE_CHECK_BUDGET"))
+      limit = std::max<uint64_t>(limit,
+                           static_cast<uint64_t>(::strtoull(overrideBudget, nullptr, 10)));
+  }
   /// Raw input accounting cannot trust locations or serialize operations.
   /// Restore the previous diagnostic mode on every exit, including nesting.
   class RawDiagnosticScope {

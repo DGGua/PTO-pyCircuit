@@ -25,6 +25,13 @@
 
 using namespace mlir;
 
+namespace {
+inline void linkTrace(llvm::StringRef stage) {
+  if (::getenv("PYC_LINK_TRACE"))
+    llvm::errs() << "[link-stage] " << stage << "\n";
+}
+} // namespace
+
 namespace acir::compiler {
 namespace {
 
@@ -302,7 +309,9 @@ admitSourceLinkUnits(llvm::ArrayRef<SourceLinkUnit> units,
   // Build one authority registry for the complete link input. This closes the
   // provider, namespace, declaration, and helper snapshots before any body is
   // passed to the native verifier or a later evaluator.
+  linkTrace("registry-start");
   auto registry = SourceHeaderRegistry::create(headers, emitError);
+  linkTrace("registry-done");
   if (failed(registry))
     return failure();
 
@@ -328,7 +337,9 @@ FailureOr<OwningOpRef<ModuleOp>> linkSourceUnits(
     StringRef execution) {
   if (resetSemantics != "strict" && resetSemantics != "if_one")
     return emitError() << "reset semantics must be strict or if_one";
+  linkTrace("admit-start");
   auto admitted = admitSourceLinkUnits(units, emitError);
+  linkTrace("admit-done");
   if (failed(admitted))
     return failure();
   SmallVector<SourceLinkUnit> orderedUnits(units);
@@ -392,6 +403,7 @@ FailureOr<OwningOpRef<ModuleOp>> linkSourceUnits(
       symbols[name.getValue()] = copy;
     }
   }
+  linkTrace("assembled");
   auto selected = symbols.find(top);
   auto root = selected == symbols.end()
                   ? ac::ModuleOp()
@@ -552,15 +564,33 @@ FailureOr<OwningOpRef<ModuleOp>> linkSourceUnits(
 
   // Capture storage outlives instrumentation. Validate before any diagnostic
   // printing, using existing hardware limits for packages with no transactions.
+  linkTrace("pipeline-start");
   TransactionStageCapture capture;
+  auto runStage = [&](std::unique_ptr<Pass> pass, llvm::StringRef name) {
+    PassManager stage(context);
+    stage.addPass(std::move(pass));
+    auto status = stage.run(*linked);
+    linkTrace(status.succeeded() ? name.str() : (name + "-FAILED").str());
+    return status;
+  };
+  if (failed(runStage(acir::createNormalizeSourceControlFlowPass(),
+                      "normalize-cf")))
+    return failure();
+  if (failed(runStage(std::make_unique<CompactLiteralPayloadWiresPass>(),
+                      "compact-literals")))
+    return failure();
+  if (failed(runStage(std::make_unique<DiscardUninstantiatedSourceTemplatesPass>(),
+                      "discard-templates")))
+    return failure();
+  if (failed(runStage(std::make_unique<NormalizeEntryBoundaryPass>(
+                          retainedStages ? &capture : nullptr),
+                      "entry-boundary")))
+    return failure();
+  if (ac::detail::findUnloweredTransaction(linked->getOperation()) &&
+      failed(runStage(acir::createAnalyzeTransactionStateSSAPass(),
+                      "analyze-ssa")))
+    return failure();
   PassManager pipeline(context);
-  pipeline.addPass(acir::createNormalizeSourceControlFlowPass());
-  pipeline.addPass(std::make_unique<CompactLiteralPayloadWiresPass>());
-  pipeline.addPass(std::make_unique<DiscardUninstantiatedSourceTemplatesPass>());
-  pipeline.addPass(std::make_unique<NormalizeEntryBoundaryPass>(
-      retainedStages ? &capture : nullptr));
-  if (ac::detail::findUnloweredTransaction(linked->getOperation()))
-    pipeline.addPass(acir::createAnalyzeTransactionStateSSAPass());
   auto route = acir::createRouteTransactionsPass();
   auto lower = target == SourceLinkTarget::Hardware
                    ? acir::createLowerTransactionsPass()
@@ -572,7 +602,10 @@ FailureOr<OwningOpRef<ModuleOp>> linkSourceUnits(
   pipeline.addPass(std::move(route));
   if (lower)
     pipeline.addPass(std::move(lower));
-  if (failed(pipeline.run(*linked)))
+  auto pipelineStatus = pipeline.run(*linked);
+  linkTrace(pipelineStatus.succeeded() ? "route-lower-ok"
+                                       : "route-lower-FAILED");
+  if (failed(pipelineStatus))
     return failure();
   if (retainedStages) {
     if (capture.beforeCount != 1 || capture.routedCount != 1 ||

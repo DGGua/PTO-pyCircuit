@@ -8487,6 +8487,7 @@ public:
       ac::HardwareSourceCheckLimits graphLimits;
       SourceCheckBudget graphBudget(graphLimits);
       if (failed(mergedEnvelope(input)) || failed(prepayClone(input, graphBudget))) {
+        input->emitError("route: merged envelope or clone prepayment failed");
         signalPassFailure();
         return;
       }
@@ -8495,6 +8496,7 @@ public:
       (*staged)->setAttr("ac.stage", attributes.getStringAttr("routed"));
       (*staged)->setAttr("ac.routed_contract", attributes.getI64IntegerAttr(llvm::any_of(staged->getOps<ac::SystemOp>(), [](ac::SystemOp system) { return system->hasAttr("ac.entry_boundary"); }) ? 5 : 4));
       if (failed(ac::verifyRoutedPackage(*staged, graphLimits))) {
+        input->emitError("route: staged routed package verification failed");
         signalPassFailure();
         return;
       }
@@ -8503,6 +8505,7 @@ public:
     }
     const auto &analysis = getAnalysis<ac::SourceTransactionStateAnalysis>();
     if (!analysis.isValid()) {
+      input->emitError("route: source transaction state analysis is invalid");
       signalPassFailure();
       return;
     }
@@ -8510,20 +8513,30 @@ public:
     limits.maxWorkUnits = uint64_t{1} << 30;
     SourceCheckBudget budget(limits);
     auto prepared = detail::prepareTransactionLowering(input, analysis, budget);
-    if (failed(prepared)) { signalPassFailure(); return; }
+    if (failed(prepared)) {
+      input->emitError("route: transaction lowering preparation failed");
+      signalPassFailure();
+      return;
+    }
     OwningOpRef<mlir::ModuleOp> routed;
     SmallVector<Operation *, 0> folds;
     SourceCheckBudget simplificationBudget(limits);
     {
       auto candidate = detail::materializeTransactionLowering(*prepared, budget);
-      if (failed(candidate) || failed(detail::verifyTransactionMaterialization(
-                                   *prepared, *candidate, budget))) {
+      if (failed(candidate)) {
+        input->emitError("route: materializeTransactionLowering failed");
+        signalPassFailure();
+      } else if (failed(detail::verifyTransactionMaterialization(*prepared,
+                                                                 *candidate,
+                                                                 budget))) {
+        input->emitError("route: verifyTransactionMaterialization failed");
         signalPassFailure();
         return;
       }
       simplificationBudget.setPhase("routed control simplification");
       if (failed(collectControlFolds(*prepared, *candidate, folds,
                                      simplificationBudget))) {
+        input->emitError("route: control fold collection failed");
         signalPassFailure();
         return;
       }
@@ -8533,6 +8546,7 @@ public:
     // replacement. The compact graph must stand on its own at the GFIR boundary.
     auto changed = simplifyRoutedControls(folds, simplificationBudget);
     if (failed(changed) || (*changed && failed(ac::verifyRoutedPackage(*routed)))) {
+      input->emitError("route: routed control simplification or package verification failed");
       signalPassFailure();
       return;
     }

@@ -23,7 +23,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--emit-verilog", action="store_true")
-    parser.add_argument("--model", choices=("functional", "timed"), default="functional")
+    parser.add_argument(
+        "--model", choices=("functional", "timed", "node", "node-heavy"), default="functional"
+    )
     parser.add_argument("--optimization", choices=("O0", "O1"), default="O1")
     parser.add_argument("--timeout", type=int, default=10800)
     args = parser.parse_args()
@@ -45,7 +47,9 @@ def main() -> int:
         else "models/calendar/pycircuit.lock.json"
     )
     pin = json.loads(pin_file.read_text())
-    if metadata["git_sha"] != pin["revision"] or metadata["llvm_version"] != pin["llvm_mlir"]:
+    if os.environ.get("WSE_ALLOW_UNPINNED") != "1" and (
+        metadata["git_sha"] != pin["revision"] or metadata["llvm_version"] != pin["llvm_mlir"]
+    ):
         raise ValueError("installed compiler/runtime must match the consumer dependency pin")
     files = [
         (ROOT / "models/calendar", "receive_checks", "wse_calendar"),
@@ -56,14 +60,27 @@ def main() -> int:
     ]
     if args.model == "timed":
         files += [(source, "event_queue", "wse_machine"), (source, "timed_machine", "wse_machine")]
+    elif args.model == "node":
+        files += [
+            (source, "event_queue", "wse_machine"),
+            (source, "node_shard", "wse_machine"),
+            (source, "node_machine", "wse_machine"),
+        ]
+    elif args.model == "node-heavy":
+        files += [
+            (source, "event_queue", "wse_machine"),
+            (source, "node_shard", "wse_machine"),
+            (source, "node_shard_heavy", "wse_machine"),
+            (source, "node_machine_heavy", "wse_machine"),
+        ]
     else:
         files.append((source, "machine", "wse_machine"))
-    driver = source / ("timed_driver.cpp" if args.model == "timed" else "driver.cpp")
-    top = (
-        "wse_machine.timed_machine.TimedWseMachine"
-        if args.model == "timed"
-        else "wse_machine.machine.WseMachine"
-    )
+    driver = source / ("driver.cpp" if args.model == "functional" else "timed_driver.cpp")
+    top = {
+        "timed": "wse_machine.timed_machine.TimedWseMachine",
+        "node": "wse_machine.node_machine.NodeWseMachine",
+        "node-heavy": "wse_machine.node_machine_heavy.NodeHeavyWseMachine",
+    }.get(args.model, "wse_machine.machine.WseMachine")
     sources = [directory / f"{stem}.py" for directory, stem, _ in files]
     sources += [
         driver,
@@ -71,11 +88,16 @@ def main() -> int:
         ROOT / "src/wse_model/programs/abi.py",
     ]
     sources.append(pin_file)
-    if args.model == "timed":
+    if args.model in ("timed", "node", "node-heavy"):
         sources.append(Path(__file__).with_name("fixed_timed_ledger.py"))
         compiled_files = []
+        top_stem = {
+            "timed": "timed_machine",
+            "node": "node_machine",
+            "node-heavy": "node_machine_heavy",
+        }[args.model]
         for directory, stem, package in files:
-            if stem in ("ledger", "timed_machine"):
+            if stem in ("ledger", top_stem):
                 fixed_directory = output / "fixed-source" / package
                 fixed_source = fixed_directory / f"{stem}.py"
                 materialize(directory / f"{stem}.py", fixed_source)

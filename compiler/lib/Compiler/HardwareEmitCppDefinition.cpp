@@ -153,13 +153,22 @@ public:
         clockPlan && llvm::any_of(clockPlan->occurrences, [&](const auto &owner) {
           return owner.definition == scopes.front().definition;
         });
-    if (!causal) {
+    const unsigned splitDepth = HardwareEmitContext::parallelDepth();
+    const unsigned moduleLevel = ctx.parallelLevel(scopes.front().definition);
+    const bool splitAllowed = splitDepth > 0 && moduleLevel < splitDepth;
+    // With a depth budget, levels at or below the frontier stay inline; without
+    // one the historical causal-based delegation is unchanged.
+    if (splitDepth == 0 ? !causal : splitAllowed) {
       auto partitions =
           ctx.analysis.getIndependentWorkSubtrees(scopes.front().definition);
       if (failed(partitions))
         return failure();
       delegated = std::move(*partitions);
     }
+    llvm::errs() << "[work-split] def=" << scopes.front().definition.getSymName()
+                 << " causal=" << causal << " level=" << moduleLevel
+                 << " depth=" << splitDepth << " delegated=" << delegated.size()
+                 << "\n";
     // Only root inputs and stable register outputs can be borrowed by the
     // known-value plan. Other owners may publish new values during Work.
     if (known &&
@@ -191,9 +200,20 @@ public:
             << "static_cast<typename decltype(" << member
             << ")::element_type *>(instance)->Work(); }},\n";
       }
-      out << "    }};\n    if (pyc_work_executor_) "
-             "pyc_work_executor_->run(pyc_tasks);\n"
-             "    else for (auto task : pyc_tasks) task.work(task.instance);\n";
+      const bool modulePool = ::getenv("PYC_PARALLEL_DEPTH") != nullptr;
+      out << "    }};\n";
+      if (modulePool)
+        out << "    if (pyc_module_pool::instance().workers() > 1) "
+               "pyc_module_pool::instance().run(pyc_tasks);\n"
+               "    else if (pyc_work_executor_) "
+               "pyc_work_executor_->run(pyc_tasks);\n"
+               "    else for (auto task : pyc_tasks) "
+               "task.work(task.instance);\n";
+      else
+        out << "    if (pyc_work_executor_) "
+               "pyc_work_executor_->run(pyc_tasks);\n"
+               "    else for (auto task : pyc_tasks) "
+               "task.work(task.instance);\n";
       statement();
     }
     tasksFinished = true;

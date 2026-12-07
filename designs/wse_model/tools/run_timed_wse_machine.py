@@ -51,7 +51,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     profile = load_timing_profile(args.profile)
     build = verify_build(simulator)
-    if build["receipt"].get("model") != "timed":
+    if build["receipt"].get("model") not in ("timed", "node", "node-heavy"):
         raise ValueError("requires a timed WSE machine build")
     receipt = {
         "status": "INCOMPLETE",
