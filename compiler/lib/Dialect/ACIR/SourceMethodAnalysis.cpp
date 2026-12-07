@@ -909,7 +909,7 @@ private:
     };
     return visit(visit, callable.row.getAs<ArrayAttr>("body_effects"), true, 0);
   }
-  static constexpr uint64_t maxWork = 1024 * 1024;
+  static constexpr uint64_t maxWork = uint64_t{1} << 30;
   static constexpr unsigned maxDepth = 128;
   llvm::DenseMap<Attribute, SourceMethodSummary> &methods;
   llvm::DenseMap<Operation *, bool> &transactions;

@@ -624,8 +624,56 @@ buildObservationPlan(HardwareEmitContext &context) {
 } // namespace
 HardwareEmitContext::HardwareEmitContext(ModuleOp package,
                                          ac::HardwareAnalysis &analysis,
-                                         bool physical)
-    : package(package), analysis(analysis), physical_(physical) {}
+                                         bool physical,
+                                         const ac::HardwareSourceCheckPlan *sharedPlan)
+    : package(package), analysis(analysis), physical_(physical),
+      sharedPlan_(sharedPlan) {}
+unsigned HardwareEmitContext::parallelDepth() {
+  if (const char *value = ::getenv("PYC_PARALLEL_DEPTH")) {
+    const long parsed = std::strtol(value, nullptr, 10);
+    if (parsed > 0)
+      return static_cast<unsigned>(parsed);
+  }
+  return 0;
+}
+
+unsigned HardwareEmitContext::parallelLevel(mlir::Operation *definition) const {
+  if (!parallelLevelsReady_) {
+    parallelLevelsReady_ = true;
+    mlir::ModuleOp packageHandle = package;
+    auto systems = packageHandle.getOps<ac::SystemOp>();
+    if (!systems.empty()) {
+      auto system = *systems.begin();
+      if (auto entry = system.getEntry().getAs<mlir::FlatSymbolRefAttr>("callee"))
+        if (auto *root = analysis.lookupDefinition(entry.getValue())) {
+          llvm::SmallVector<std::pair<mlir::Operation *, unsigned>, 16> queue;
+          parallelLevels_[root] = 0;
+          queue.emplace_back(root, 0u);
+          while (!queue.empty()) {
+            auto [module, level] = queue.pop_back_val();
+            llvm::SmallVector<mlir::Operation *, 8> children;
+            for (mlir::Operation &op : module->getRegion(0).front().getOperations())
+              if (auto instance = mlir::dyn_cast<ac::InstanceOp>(op))
+                if (auto *callee = analysis.resolveCallee(instance))
+                  if (llvm::isa<ac::ModuleOp>(callee))
+                    children.push_back(callee);
+            const bool branching = children.size() > 1;
+            for (mlir::Operation *child : children) {
+              const unsigned childLevel = level + (branching ? 1u : 0u);
+              auto it = parallelLevels_.find(child);
+              if (it == parallelLevels_.end() || childLevel < it->second) {
+                parallelLevels_[child] = childLevel;
+                queue.emplace_back(child, childLevel);
+              }
+            }
+          }
+        }
+    }
+  }
+  auto it = parallelLevels_.find(definition);
+  return it == parallelLevels_.end() ? ~0u : it->second;
+}
+
 LogicalResult HardwareEmitContext::prepare() { return prepareImpl(false); }
 LogicalResult HardwareEmitContext::prepareNativeChecks() {
   return prepareImpl(true);
@@ -678,15 +726,26 @@ std::string HardwareEmitContext::rtlReset(StringRef expression) const {
 }
 LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
   sourceChecks_.reset();
+  planFreshlyPrepared_ = false;
   clockSources_.reset();
   names_.clear();
   if (!package)
     return failure();
-  // Building the plan includes full package verification. Retain that result
-  // instead of verifying and expanding the same occurrence closure twice.
-  auto checks = analysis.getSourceCheckPlan();
-  if (failed(checks))
-    return failure();
+  // A shared plan from the same emit invocation replaces the rebuild.
+  // The fresh flag stays false: the plan was not built by this context,
+  // so the prepared-parts entries still run their rebuild-and-compare.
+  if (sharedPlan_) {
+    sourceChecks_ = *sharedPlan_;
+  } else {
+    // Building the plan includes full package verification. Retain that
+    // result instead of verifying and expanding the same occurrence
+    // closure twice.
+    auto checks = analysis.getSourceCheckPlan();
+    if (failed(checks))
+      return failure();
+    sourceChecks_ = std::move(*checks);
+    planFreshlyPrepared_ = true;
+  }
   if (package.walk([](ac::ClockSourceOp) { return WalkResult::interrupt(); })
           .wasInterrupted()) {
     auto sources = ac::getHardwareClockSourcePlan(package);
@@ -1116,12 +1175,11 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
     names_.try_emplace(site, std::move(names));
   }
   if (physical_) {
-    auto projection = analysis.getPhysicalProjection(*checks);
+    auto projection = analysis.getPhysicalProjection(sourceChecks_.value());
     if (failed(projection))
       return failure();
     physicalProjection_ = *projection;
   }
-  sourceChecks_ = std::move(*checks);
   return success();
 }
 const EmitNames &HardwareEmitContext::names(Operation *definition) const {

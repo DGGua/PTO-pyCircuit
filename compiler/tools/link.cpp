@@ -548,6 +548,8 @@ bool publishNoClobberOutputs(
 mlir::LogicalResult runLink(const Options &options, mlir::MLIRContext &context,
                             std::string &result, std::string &entryOwner,
                             acir::compiler::SourceLinkStages &stages) {
+  if (::getenv("PYC_LINK_TRACE"))
+    llvm::errs() << "[link-trace] runLink enter\n";
   llvm::SmallVector<acir::compiler::SourceLinkParameterBinding> parameters;
   if (options.parameters) {
     auto parsed = readParameterBindings(*options.parameters);
@@ -590,6 +592,10 @@ mlir::LogicalResult runLink(const Options &options, mlir::MLIRContext &context,
     }
   }
 
+  auto trace = [](llvm::StringRef stage) {
+    if (::getenv("PYC_LINK_TRACE"))
+      llvm::errs() << "[link-trace] " << stage << "\n";
+  };
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
@@ -599,13 +605,18 @@ mlir::LogicalResult runLink(const Options &options, mlir::MLIRContext &context,
                                   : acir::compiler::SourceLinkTarget::Hardware,
       options.transactionInputOutput ? &stages : nullptr, parameters,
       options.resetSemantics.value_or("strict"), options.execution.value_or(""));
+  if (::getenv("PYC_LINK_TRACE"))
+    llvm::errs() << "[link-trace] SourceLink -> " << (mlir::failed(program) ? "fail" : "ok") << "\n";
   if (mlir::failed(program))
     return mlir::failure();
   auto root = llvm::dyn_cast_or_null<acir::ac::ModuleOp>(
       mlir::SymbolTable::lookupSymbolIn(**program, *options.top));
+  trace("lookup-root");
   if (*options.target == "final") {
     acir::ac::HardwareAnalysis analysis(**program);
     auto bindings = acir::ac::detail::resolveHardwareLogicalRootBindings(analysis);
+    if (::getenv("PYC_LINK_TRACE"))
+      llvm::errs() << "[link-trace] bindings -> " << (mlir::failed(bindings) ? "fail" : "ok") << "\n";
     if (mlir::failed(bindings)) return mlir::failure();
     root = llvm::dyn_cast_or_null<acir::ac::ModuleOp>(bindings->owner);
   }

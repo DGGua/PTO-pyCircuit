@@ -14,7 +14,7 @@
 using namespace mlir;
 namespace acir::ac {
 namespace {
-constexpr uint64_t maxWork = 1024 * 1024;
+constexpr uint64_t maxWork = uint64_t{1} << 30;
 constexpr unsigned maxDepth = 128;
 
 bool payload(Type type) {

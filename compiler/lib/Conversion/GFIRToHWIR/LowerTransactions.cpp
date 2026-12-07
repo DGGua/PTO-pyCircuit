@@ -217,7 +217,7 @@ public:
     // clone, exact correspondence proof and final verification in this phase,
     // just as they do through the routing envelope transition above.
     if (ac::detail::findUnloweredTransaction(input))
-      limits.maxWorkUnits = 1024 * 1024;
+      limits.maxWorkUnits = uint64_t{1} << 30;
     auto candidate = detail::refineRoutedHardware(input, limits);
     if (failed(candidate)) {
       signalPassFailure();
