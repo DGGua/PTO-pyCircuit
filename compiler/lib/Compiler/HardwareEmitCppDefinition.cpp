@@ -12,31 +12,8 @@
 #include "llvm/ADT/StringSwitch.h"
 #include <array>
 #include <deque>
-#include <limits>
 #include <set>
 #include <tuple>
-// Diagnostics for the index-bound proof; inert unless PYC_IDX_DEBUG is set.
-static FILE *pycIdxLog() {
-  static FILE *log = ::getenv("PYC_IDX_DEBUG")
-                          ? ::fopen("/tmp/pyc_idx_debug.log", "a")
-                          : nullptr;
-  return log;
-}
-static std::optional<std::uint64_t> pycIdxMagnitude(mlir::Attribute value) {
-  if (!value) return std::nullopt;
-  if (auto integer = mlir::dyn_cast<mlir::IntegerAttr>(value))
-    return integer.getValue().getZExtValue();
-  if (auto mathInt = mlir::dyn_cast<acir::ac::MathIntAttr>(value)) {
-    std::uint64_t parsed = 0;
-    if (!mathInt.getCanonicalValue().getAsInteger(10, parsed))
-      return std::optional<std::uint64_t>(parsed);
-  }
-  return std::nullopt;
-}
-static void pycIdxNote(const char *why) {
-  if (FILE *log = pycIdxLog())
-    ::fprintf(log, "    fail=%s\n", why);
-}
 using namespace mlir;
 namespace acir::compiler {
 namespace {
@@ -192,10 +169,6 @@ public:
         return failure();
       delegated = std::move(*partitions);
     }
-    llvm::errs() << "[work-split] def=" << scopes.front().definition.getSymName()
-                 << " causal=" << causal << " level=" << moduleLevel
-                 << " depth=" << splitDepth << " delegated=" << delegated.size()
-                 << "\n";
     // Only root inputs and stable register outputs can be borrowed by the
     // known-value plan. Other owners may publish new values during Work.
     if (known &&
@@ -217,9 +190,10 @@ public:
       // Longest-processing-time first: the heaviest subtrees start before the
       // pool drains the light ones, so no single task lands after the batch.
       SmallVector<Operation *> ordered(delegated.begin(), delegated.end());
-      llvm::stable_sort(ordered, [&](Operation *left, Operation *right) {
-        return taskCost(left, scopes.front()) > taskCost(right, scopes.front());
-      });
+      if (splitDepth > 0)
+        llvm::stable_sort(ordered, [&](Operation *left, Operation *right) {
+          return taskCost(left, scopes.front()) > taskCost(right, scopes.front());
+        });
       if (pipelineXfer != nullptr && ordered.size() != pipelineXfer->size()) {
         scopes.front().definition.emitError()
             << "Xfer pipeline table does not match the Work batch";
@@ -254,7 +228,7 @@ public:
               << "static_cast<typename decltype(" << member
               << ")::element_type *>(instance)->pyc_xfer_commit(); }},\n";
         }
-      const bool modulePool = ::getenv("PYC_PARALLEL_DEPTH") != nullptr;
+      const bool modulePool = splitDepth > 0;
       out << "    }};\n";
       if (pipelined) {
         out << "    static constexpr unsigned pyc_task_dep[" << tableSize
@@ -1941,136 +1915,6 @@ private:
       auto iw = width(indexValue.getType(), s, op);
       if (failed(index) || failed(n) || failed(iw))
         return failure();
-      // A value lowered from `x % N` is bounded by N. Recognising the
-      // lowering shape (x - (x*reciprocal >> shift)*N) keeps the proof
-      // independent of whether the modulus survives canonicalization.
-      auto provenModBound = [&](Value value) -> std::optional<std::uint64_t> {
-        auto subtract = value.getDefiningOp<ac::BitsBinaryOp>();
-        if (!subtract || subtract->getNumOperands() != 2) {
-          pycIdxNote("index-not-binary");
-          return std::nullopt;
-        }
-        Value numerator = subtract->getOperand(0), tail = subtract->getOperand(1);
-        auto multiply = tail.getDefiningOp<ac::BitsBinaryOp>();
-        if (!multiply || multiply->getNumOperands() != 2) {
-          pycIdxNote("tail-not-binary");
-          return std::nullopt;
-        }
-        Value quotient, divisorValue;
-        for (Value operand : multiply->getOperands()) {
-          if (operand.getDefiningOp<ac::BitsConstantOp>())
-            divisorValue = operand;
-          else
-            quotient = operand;
-        }
-        if (!quotient || !divisorValue) {
-          pycIdxNote("no-constant-divisor");
-          return std::nullopt;
-        }
-        // The quotient must come from the same numerator; canonicalization can
-        // move the extract, so search a bounded depth instead of one hop.
-        bool derived = false;
-        SmallVector<Value, 8> pending{quotient};
-        for (unsigned step = 0; step < 24 && !pending.empty() && !derived; ++step) {
-          Value current = pending.pop_back_val();
-          if (current == numerator) {
-            derived = true;
-            break;
-          }
-          auto *definition = current.getDefiningOp();
-          if (!definition) continue;
-          if (auto resize = dyn_cast<ac::BitsResizeOp>(definition))
-            if (resize->getNumOperands() == 1 && resize->getOperand(0) == numerator) {
-              derived = true;
-              break;
-            }
-          if (isa<ac::BitsBinaryOp, ac::BitsExtractOp, ac::BitsResizeOp>(definition))
-            for (Value operand : definition->getOperands()) pending.push_back(operand);
-        }
-        if (!derived) {
-          pycIdxNote("quotient-not-from-numerator");
-          return std::nullopt;
-        }
-        auto constant = divisorValue.getDefiningOp<ac::BitsConstantOp>();
-        if (!constant) {
-          pycIdxNote("divisor-not-constant-op");
-          return std::nullopt;
-        }
-        auto expression = dyn_cast<ac::StaticExprAttr>(constant->getAttr("value"));
-        if (!expression) {
-          pycIdxNote("divisor-attr-not-static");
-          return std::nullopt;
-        }
-        auto evaluated = ctx.analysis.evaluateStatic(expression, s.bindings, op);
-        if (failed(evaluated)) {
-          pycIdxNote("divisor-not-evaluable");
-          return std::nullopt;
-        }
-        std::uint64_t divisorBound = 0;
-        bool divisorKnown = false;
-        if (auto integer = dyn_cast<IntegerAttr>(*evaluated)) {
-          divisorBound = integer.getValue().getZExtValue();
-          divisorKnown = true;
-        } else if (auto mathInt = dyn_cast<ac::MathIntAttr>(*evaluated)) {
-          llvm::StringRef text = mathInt.getCanonicalValue();
-          std::uint64_t parsed = 0;
-          if (!text.getAsInteger(10, parsed)) {
-            divisorBound = parsed;
-            divisorKnown = true;
-          }
-        }
-        if (!divisorKnown) {
-          pycIdxNote("divisor-not-integer");
-          return std::nullopt;
-        }
-        const std::uint64_t bound = divisorBound;
-        if (bound == 0) {
-          pycIdxNote("zero-divisor");
-          return std::nullopt;
-        }
-        pycIdxNote("proved");
-        return bound;
-      };
-      if (::getenv("PYC_IDX_DEBUG")) {
-        if (FILE *log = pycIdxLog()) {
-          auto *definition = indexValue.getDefiningOp();
-          std::string text =
-              definition ? definition->getName().getStringRef().str() : "arg";
-          if (definition)
-            if (auto attr = definition->getAttr("opcode"))
-              text += ":" + llvm::cast<StringAttr>(attr).getValue().str();
-          ::fprintf(log, "SITE index=%s nops=%d bound=%s extent=%s\n",
-                    text.c_str(), definition ? definition->getNumOperands() : 0,
-                    provenModBound(indexValue) ? "hit" : "miss", n->c_str());
-        }
-      }
-      // The check is redundant when the index cannot exceed the extent: a
-      // lowered modulus with N <= extent, or a literal index inside range.
-      bool indexInRange = false;
-      std::optional<std::uint64_t> extentValue;
-      if (auto table = dyn_cast<ac::TableType>(tableInput.getType()))
-        if (table.getShape().size() == 1) {
-          auto extentValueEval = ctx.analysis.evaluateStatic(
-              cast<ac::StaticExprAttr>(table.getShape()[0]), s.bindings, op);
-          if (succeeded(extentValueEval))
-            extentValue = pycIdxMagnitude(*extentValueEval);
-        }
-      if (extentValue) {
-        if (auto bound = provenModBound(indexValue))
-          indexInRange = *extentValue >= *bound;
-        if (!indexInRange)
-          if (auto constant = indexValue.getDefiningOp<ac::BitsConstantOp>()) {
-            auto expression =
-                dyn_cast<ac::StaticExprAttr>(constant->getAttr("value"));
-            if (expression) {
-              auto literal =
-                  ctx.analysis.evaluateStatic(expression, s.bindings, op);
-              if (succeeded(literal))
-                if (auto value = pycIdxMagnitude(*literal))
-                  indexInRange = *extentValue > *value;
-            }
-          }
-      }
       if (known) {
         // An out-of-range lookup yields X. Admit this plan only when the
         // closed extent covers every value representable by the index.
@@ -2111,26 +1955,9 @@ private:
             << range << ");\n";
         return *result;
       }
-
       auto input = emit(s, tableInput, path);
       if (failed(input))
         return failure();
-      if (indexInRange) {
-        out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
-            << "; ++pyc_lane) {\n      auto pyc_index = " << *index
-            << ".element(pyc_lane);\n      for (std::size_t pyc_field = 0; "
-               "pyc_field < ("
-            << resultPlan->count << "); ++pyc_field) {\n        " << *result
-            << ".element(pyc_lane * (" << resultPlan->count
-            << ") + pyc_field) = gfsim::wire<" << *p
-            << ">::unknown();\n        if (pyc_index.packed().isFullyKnown()) "
-            << *result << ".element(pyc_lane * (" << resultPlan->count
-            << ") + pyc_field) = " << *input
-            << ".element((pyc_lane * (" << *n << ") + pyc_index"
-            << ".packed().value().value()) * (" << resultPlan->count
-            << ") + pyc_field);\n      }\n    }\n";
-        return *result;
-      }
       out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
           << "; ++pyc_lane) {\n      auto pyc_range = " << range
           << ";\n      for (std::size_t pyc_field = 0; pyc_field < ("
