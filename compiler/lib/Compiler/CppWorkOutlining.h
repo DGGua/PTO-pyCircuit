@@ -153,14 +153,6 @@ private:
   std::size_t maxStatementBytes = 0;
 };
 
-// PYC_XFER_PIPELINE merges the Work and Xfer batches so a module's Xfer may
-// start as soon as its own module's Work finished.
-inline bool cppXferPipelineEnabled() {
-  const char *value = ::getenv("PYC_XFER_PIPELINE");
-  return ::getenv("PYC_PARALLEL_DEPTH") != nullptr && value != nullptr &&
-         std::strtoul(value, nullptr, 10) != 0;
-}
-
 inline llvm::StringRef cppWorkModulePoolSupport() {
   static const std::string pool = [] {
     std::string text = R"cpp(
@@ -229,40 +221,6 @@ public:
     busy_ = false;
   }
 )cpp";
-    if (cppXferPipelineEnabled()) {
-      text += R"cpp(
-  // Dependency-gated batch: a task may run once the task named in its dep entry
-  // finished, so a module's Xfer starts as soon as its own Work is done.
-  void run(std::span<const gfsim::WorkItem> items, const unsigned *dep) {
-    if (items.empty()) return;
-    if (workers_ <= 1 || items.size() <= 1 || busy_ || items.size() > kMaxTasks) {
-      for (const gfsim::WorkItem &it : items) it.work(it.instance);
-      return;
-    }
-    const std::size_t size = items.size();
-    const unsigned long gen = generation_.load(std::memory_order_relaxed) + 1;
-    const std::uint64_t tag = tagOf(gen);
-    batch_.store(items.data(), std::memory_order_relaxed);
-    batchSize_.store(size, std::memory_order_relaxed);
-    workCount_ = 0;
-    while (workCount_ < size && dep[workCount_] == kNoDependency) ++workCount_;
-    for (std::size_t i = 0; i < size; ++i) {
-      done_[i].value.store(0, std::memory_order_relaxed);
-      issued_[i] = 0;
-    }
-    for (std::size_t w = 0; w < workers_; ++w) {
-      for (std::size_t k = 0; k < kDepth; ++k)
-        slots_[w].s[k].claim.store(kEmpty, std::memory_order_relaxed);
-      slots_[w].finished.store(0, std::memory_order_relaxed);
-    }
-    std::atomic_thread_fence(std::memory_order_release);
-    generation_.store(gen, std::memory_order_release);
-    busy_ = true;
-    dispatchDependent(tag, size, dep);
-    busy_ = false;
-  }
-)cpp";
-    }
     text += R"cpp(
 private:
   static constexpr std::size_t kMaxWorkers = 64;
@@ -337,66 +295,6 @@ private:
     }
   }
 )cpp";
-    if (cppXferPipelineEnabled()) {
-      text += R"cpp(
-  void dispatchDependent(std::uint64_t tag, std::size_t size,
-                         const unsigned *dep) {
-    std::size_t nextWork = 0;
-    std::size_t nextXfer = workCount_;
-    std::size_t issued = 0;
-    bool sent = false;
-    for (;;) {
-      if (!sent) {
-        // One slot per worker before the second slot of any worker, as run() does.
-        for (std::size_t k = 0; k < kDepth; ++k) {
-          for (std::size_t n = 0; n < workers_ && issued < size; ++n) {
-            const std::size_t w = (k & 1u) ? (workers_ - 1 - n) : n;
-            Slot &s = slots_[w].s[k];
-            if (s.claim.load(std::memory_order_relaxed) != kEmpty) continue;
-            std::size_t index = size;
-            if (nextWork < workCount_) {
-              // Work without a dependency comes first so the critical path never
-              // waits behind a ready Xfer.
-              index = nextWork++;
-            } else {
-              // Then the first Xfer in cursor order whose dependency finished.
-              for (std::size_t step = 0; step < size - workCount_; ++step) {
-                const std::size_t candidate = nextXfer;
-                nextXfer = nextXfer + 1 == size ? workCount_ : nextXfer + 1;
-                if (issued_[candidate]) continue;
-                const unsigned needed = dep[candidate];
-                if (needed == kNoDependency ||
-                    (needed < size &&
-                     done_[needed].value.load(std::memory_order_acquire) != 0)) {
-                  index = candidate;
-                  break;
-                }
-              }
-            }
-            if (index == size) continue;
-            issued_[index] = 1;
-            s.index.store(index, std::memory_order_relaxed);
-            s.claim.store(tag, std::memory_order_release);
-            ++issued;
-          }
-        }
-        if (issued >= size && !anySlotBusy()) {
-          for (std::size_t w = 0; w < workers_; ++w)
-            for (std::size_t k = 0; k < kDepth; ++k)
-              slots_[w].s[k].claim.store(kDone, std::memory_order_release);
-          sent = true;
-        }
-      } else {
-        std::size_t finished = 0;
-        for (std::size_t w = 0; w < workers_; ++w)
-          finished += slots_[w].finished.load(std::memory_order_acquire);
-        if (finished >= size) return;
-      }
-      __builtin_ia32_pause();
-    }
-  }
-)cpp";
-    }
     text += R"cpp(
   void worker(std::size_t me) {
     unsigned long seen = 0;
@@ -421,10 +319,6 @@ private:
             const double t0 = probe::now();
             batch[i].work(batch[i].instance);
 )cpp";
-    if (cppXferPipelineEnabled()) {
-      text += R"cpp(            if (i < kMaxTasks) done_[i].value.store(1, std::memory_order_release);
-)cpp";
-    }
     text += R"cpp(            const double t1 = probe::now();
             probe::record(static_cast<unsigned>(i), static_cast<int>(me), t0, t1);
             box.finished.store(++done, std::memory_order_release);
@@ -454,20 +348,6 @@ private:
   Mailbox slots_[kMaxWorkers];
   static inline thread_local bool busy_ = false;
 )cpp";
-    if (cppXferPipelineEnabled()) {
-      text += R"cpp(
-  // Completion flags for the dependency-gated batch, one cache line per task so
-  // workers finishing different tasks never share a line.
-  struct alignas(64) DoneFlag {
-    std::atomic<std::uint32_t> value{0};
-  };
-  static constexpr std::uint32_t kNoDependency = 0xffffffffu;
-  static constexpr std::size_t kMaxTasks = 512;
-  std::size_t workCount_ = 0;
-  unsigned char issued_[kMaxTasks] = {};
-  DoneFlag done_[kMaxTasks];
-)cpp";
-    }
     text += R"cpp(};
 )cpp";
     return text;

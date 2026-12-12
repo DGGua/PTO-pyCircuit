@@ -90,8 +90,6 @@ public:
     scopes.push_back({definition, b, nullptr, nullptr, "this->", "pyc_count"});
   }
   bool needsOutlining() const { return exceededSize; }
-  // Xfer tasks merged into the Work batch when PYC_XFER_PIPELINE is set.
-  const SmallVector<Operation *> *pipelineXfer = nullptr;
   std::string knownGuard() const {
     return llvm::join(knownConditions.begin(), knownConditions.end(), " && ");
   }
@@ -107,19 +105,16 @@ public:
   // with named planes to discover shared producers before deciding to inline.
   static FailureOr<std::string>
   emitOutlined(HardwareEmitContext &ctx, ac::ModuleOp definition,
-               CppWorkOutlining &outline, bool known = false,
-               const SmallVector<Operation *> *pipelineXfer = nullptr) {
+               CppWorkOutlining &outline, bool known = false) {
     llvm::DenseSet<Value> shared;
     llvm::raw_null_ostream discard;
     WorkEmitter plan(ctx, definition, discard, false, nullptr, false, known);
     plan.sharedScalars = &shared;
-    plan.pipelineXfer = pipelineXfer;
     if (failed(plan.run()))
       return failure();
     WorkEmitter emit(ctx, definition, outline.stream, false, &outline, false,
                      known);
     emit.sharedScalars = &shared;
-    emit.pipelineXfer = pipelineXfer;
     if (failed(emit.run()))
       return failure();
     return emit.knownGuard();
@@ -194,70 +189,28 @@ public:
         llvm::stable_sort(ordered, [&](Operation *left, Operation *right) {
           return taskCost(left, scopes.front()) > taskCost(right, scopes.front());
         });
-      if (pipelineXfer != nullptr && ordered.size() != pipelineXfer->size()) {
-        scopes.front().definition.emitError()
-            << "Xfer pipeline table does not match the Work batch";
-        return failure();
-      }
-      // Longest-processing-time order fixes the table index of each child, so an
-      // Xfer entry depends on the Work entry that precedes it.
-      const bool pipelined = pipelineXfer != nullptr;
-      const std::size_t tableSize =
-          pipelined ? 2 * ordered.size() : ordered.size();
-      auto entry = [](const std::string &member, llvm::StringRef call) {
-        return "      {" + member + ".get(), +[](void *instance) { "
-               "static_cast<typename decltype(" +
-               member + ")::element_type *>(instance)->" + call.str() +
-               "(); }},\n";
-      };
-      std::string workEntries, xferEntries;
+      const bool modulePool = splitDepth > 0;
+      statement();
+      out << "    std::array<gfsim::WorkItem, " << ordered.size()
+          << "> pyc_tasks{{\n";
       for (Operation *task : ordered) {
         auto child = id(
             task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
         if (failed(child))
           return failure();
         auto member = "pyc_instance_" + *child;
-        workEntries += entry(member, "Work");
-        if (pipelined)
-          xferEntries += entry(member, "pyc_xfer_commit");
+        out << "      {" << member << ".get(), +[](void *instance) { "
+            << "static_cast<typename decltype(" << member
+            << ")::element_type *>(instance)->Work(); }},\n";
       }
-      const bool modulePool = splitDepth > 0;
-      statement();
-      out << "    std::array<gfsim::WorkItem, " << tableSize
-          << "> pyc_tasks{{\n" << workEntries << xferEntries << "    }};\n";
-      if (pipelined) {
-        out << "    static constexpr unsigned pyc_task_dep[" << tableSize
-            << "]{\n";
-        for (std::size_t i = 0; i < ordered.size(); ++i)
-          out << "      0xffffffffu,\n";
-        for (std::size_t i = 0; i < ordered.size(); ++i)
-          out << "      " << i << "u,\n";
-        out << "    };\n";
-      }
-      if (pipelined || modulePool)
+      out << "    }};\n";
+      if (modulePool)
         out << "    if (pyc_module_pool::instance().workers() > 1) "
-            << (pipelined ? "pyc_module_pool::instance().run(pyc_tasks, "
-                            "pyc_task_dep);\n"
-                          : "pyc_module_pool::instance().run(pyc_tasks);\n")
-            << "    else ";
+               "pyc_module_pool::instance().run(pyc_tasks);\n    else ";
       else
         out << "    ";
-      if (pipelined)
-        out << "if (pyc_work_executor_) {\n"
-               "      pyc_work_executor_->run(std::span<const gfsim::WorkItem>("
-               "pyc_tasks.data(), "
-            << ordered.size()
-            << "));\n"
-               "      pyc_work_executor_->run(std::span<const gfsim::WorkItem>("
-               "pyc_tasks.data() + "
-            << ordered.size() << ", " << ordered.size()
-            << "));\n"
-               "    } else for (auto task : pyc_tasks) "
-               "task.work(task.instance);\n";
-      else
-        out << "if (pyc_work_executor_) pyc_work_executor_->run(pyc_tasks);\n"
-               "    else for (auto task : pyc_tasks) "
-               "task.work(task.instance);\n";
+      out << "if (pyc_work_executor_) pyc_work_executor_->run(pyc_tasks);\n"
+             "    else for (auto task : pyc_tasks) task.work(task.instance);\n";
       statement();
     }
     tasksFinished = true;
@@ -2456,23 +2409,16 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
       return failure();
     xferDelegated = std::move(*partitions);
   }
-  // PYC_XFER_PIPELINE turns the two batches into one dependency-gated table, so
-  // a child's Xfer may run as soon as that child's Work finished.
-  const bool pipelineBatch =
-      cppXferPipelineEnabled() && xferDelegated.size() >= 2;
   std::string workBody;
   llvm::raw_string_ostream workStream(workBody);
   WorkEmitter work(ctx, definition, workStream, false, nullptr, true);
-  work.pipelineXfer = pipelineBatch ? &xferDelegated : nullptr;
   auto emitted = work.run();
   if (failed(emitted) && !work.needsOutlining())
     return failure();
   if (work.needsOutlining() ||
       workBody.size() > CppWorkOutlining::outlineTriggerBytes) {
     CppWorkOutlining outline;
-    if (failed(WorkEmitter::emitOutlined(ctx, definition, outline, false,
-                                         pipelineBatch ? &xferDelegated
-                                                       : nullptr)))
+    if (failed(WorkEmitter::emitOutlined(ctx, definition, outline)))
       return failure();
     std::string guard;
     if (!observes && !causal) {
@@ -2561,14 +2507,8 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
            "    pyc_clear_check_snapshots();\n  }\n"
            "  void pyc_discard_macrostep() noexcept { DiscardNext(); }\n";
   }
-  // The pipeline table commits a child before the system-level Precheck runs,
-  // so the clear that guards Precheck stays in Xfer rather than in the commit.
-  const bool splitCommit = cppXferPipelineEnabled();
   for (StringRef method : {"Xfer", "DiscardNext"}) {
-    const bool commitBody = method == "Xfer" && splitCommit;
-    out << "  void ";
-    out << (commitBody ? StringRef("pyc_xfer_commit") : method);
-    out << "() noexcept {\n";
+    out << "  void " << method << "() noexcept {\n";
     SmallVector<const ChildInfo *> xferBatch;
     if (method == "Xfer" && causal)
       out << "    if (pyc_macrostep_active_) { pyc_publish_macrostep(); return; }\n";
@@ -2627,7 +2567,7 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
             << child.type << "::Outputs" << result << "; });\n";
       }
     }
-    if (!xferBatch.empty() && !pipelineBatch) {
+    if (!xferBatch.empty()) {
       out << "    std::array<gfsim::WorkItem, " << xferBatch.size()
           << "> pyc_xfer_tasks{{\n";
       for (const ChildInfo *child : xferBatch)
@@ -2644,13 +2584,9 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
     }
     if (method == "Xfer") {
       emitCppSamplingXfer(ctx, definition, out);
-      if (!commitBody)
-        out << "    pyc_clear_check_snapshots();\n";
+      out << "    pyc_clear_check_snapshots();\n";
     }
     out << "  }\n";
-    if (commitBody)
-      out << "  void Xfer() noexcept {\n    pyc_xfer_commit();\n"
-             "    pyc_clear_check_snapshots();\n  }\n";
   }
   out << "  void Reset() noexcept {\n";
   if (causal)
