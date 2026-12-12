@@ -12,8 +12,31 @@
 #include "llvm/ADT/StringSwitch.h"
 #include <array>
 #include <deque>
+#include <limits>
 #include <set>
 #include <tuple>
+// Diagnostics for the index-bound proof; inert unless PYC_IDX_DEBUG is set.
+static FILE *pycIdxLog() {
+  static FILE *log = ::getenv("PYC_IDX_DEBUG")
+                          ? ::fopen("/tmp/pyc_idx_debug.log", "a")
+                          : nullptr;
+  return log;
+}
+static std::optional<std::uint64_t> pycIdxMagnitude(mlir::Attribute value) {
+  if (!value) return std::nullopt;
+  if (auto integer = mlir::dyn_cast<mlir::IntegerAttr>(value))
+    return integer.getValue().getZExtValue();
+  if (auto mathInt = mlir::dyn_cast<acir::ac::MathIntAttr>(value)) {
+    std::uint64_t parsed = 0;
+    if (!mathInt.getCanonicalValue().getAsInteger(10, parsed))
+      return std::optional<std::uint64_t>(parsed);
+  }
+  return std::nullopt;
+}
+static void pycIdxNote(const char *why) {
+  if (FILE *log = pycIdxLog())
+    ::fprintf(log, "    fail=%s\n", why);
+}
 using namespace mlir;
 namespace acir::compiler {
 namespace {
@@ -90,6 +113,8 @@ public:
     scopes.push_back({definition, b, nullptr, nullptr, "this->", "pyc_count"});
   }
   bool needsOutlining() const { return exceededSize; }
+  // Xfer tasks merged into the Work batch when PYC_XFER_PIPELINE is set.
+  const SmallVector<Operation *> *pipelineXfer = nullptr;
   std::string knownGuard() const {
     return llvm::join(knownConditions.begin(), knownConditions.end(), " && ");
   }
@@ -103,19 +128,21 @@ public:
   }
   // IR use counts precede flattened port and field forwarding. Schedule once
   // with named planes to discover shared producers before deciding to inline.
-  static FailureOr<std::string> emitOutlined(HardwareEmitContext &ctx,
-                                             ac::ModuleOp definition,
-                                             CppWorkOutlining &outline,
-                                             bool known = false) {
+  static FailureOr<std::string>
+  emitOutlined(HardwareEmitContext &ctx, ac::ModuleOp definition,
+               CppWorkOutlining &outline, bool known = false,
+               const SmallVector<Operation *> *pipelineXfer = nullptr) {
     llvm::DenseSet<Value> shared;
     llvm::raw_null_ostream discard;
     WorkEmitter plan(ctx, definition, discard, false, nullptr, false, known);
     plan.sharedScalars = &shared;
+    plan.pipelineXfer = pipelineXfer;
     if (failed(plan.run()))
       return failure();
     WorkEmitter emit(ctx, definition, outline.stream, false, &outline, false,
                      known);
     emit.sharedScalars = &shared;
+    emit.pipelineXfer = pipelineXfer;
     if (failed(emit.run()))
       return failure();
     return emit.knownGuard();
@@ -153,13 +180,22 @@ public:
         clockPlan && llvm::any_of(clockPlan->occurrences, [&](const auto &owner) {
           return owner.definition == scopes.front().definition;
         });
-    if (!causal) {
+    const unsigned splitDepth = HardwareEmitContext::parallelDepth();
+    const unsigned moduleLevel = ctx.parallelLevel(scopes.front().definition);
+    const bool splitAllowed = splitDepth > 0 && moduleLevel < splitDepth;
+    // With a depth budget, levels at or below the frontier stay inline; without
+    // one the historical causal-based delegation is unchanged.
+    if (splitDepth == 0 ? !causal : splitAllowed) {
       auto partitions =
           ctx.analysis.getIndependentWorkSubtrees(scopes.front().definition);
       if (failed(partitions))
         return failure();
       delegated = std::move(*partitions);
     }
+    llvm::errs() << "[work-split] def=" << scopes.front().definition.getSymName()
+                 << " causal=" << causal << " level=" << moduleLevel
+                 << " depth=" << splitDepth << " delegated=" << delegated.size()
+                 << "\n";
     // Only root inputs and stable register outputs can be borrowed by the
     // known-value plan. Other owners may publish new values during Work.
     if (known &&
@@ -178,10 +214,26 @@ public:
           return failure();
       }
     if (!delegated.empty()) {
+      // Longest-processing-time first: the heaviest subtrees start before the
+      // pool drains the light ones, so no single task lands after the batch.
+      SmallVector<Operation *> ordered(delegated.begin(), delegated.end());
+      llvm::stable_sort(ordered, [&](Operation *left, Operation *right) {
+        return taskCost(left, scopes.front()) > taskCost(right, scopes.front());
+      });
+      if (pipelineXfer != nullptr && ordered.size() != pipelineXfer->size()) {
+        scopes.front().definition.emitError()
+            << "Xfer pipeline table does not match the Work batch";
+        return failure();
+      }
+      // Longest-processing-time order fixes the table index of each child, so an
+      // Xfer entry depends on the Work entry that precedes it.
+      const bool pipelined = pipelineXfer != nullptr;
+      const std::size_t tableSize =
+          pipelined ? 2 * ordered.size() : ordered.size();
       statement();
-      out << "    std::array<gfsim::WorkItem, " << delegated.size()
+      out << "    std::array<gfsim::WorkItem, " << tableSize
           << "> pyc_tasks{{\n";
-      for (Operation *task : delegated) {
+      for (Operation *task : ordered) {
         auto child = id(
             task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
         if (failed(child))
@@ -191,9 +243,52 @@ public:
             << "static_cast<typename decltype(" << member
             << ")::element_type *>(instance)->Work(); }},\n";
       }
-      out << "    }};\n    if (pyc_work_executor_) "
-             "pyc_work_executor_->run(pyc_tasks);\n"
-             "    else for (auto task : pyc_tasks) task.work(task.instance);\n";
+      if (pipelined)
+        for (Operation *task : ordered) {
+          auto child = id(
+              task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
+          if (failed(child))
+            return failure();
+          auto member = "pyc_instance_" + *child;
+          out << "      {" << member << ".get(), +[](void *instance) { "
+              << "static_cast<typename decltype(" << member
+              << ")::element_type *>(instance)->pyc_xfer_commit(); }},\n";
+        }
+      const bool modulePool = ::getenv("PYC_PARALLEL_DEPTH") != nullptr;
+      out << "    }};\n";
+      if (pipelined) {
+        out << "    static constexpr unsigned pyc_task_dep[" << tableSize
+            << "]{\n";
+        for (std::size_t i = 0; i < ordered.size(); ++i)
+          out << "      0xffffffffu,\n";
+        for (std::size_t i = 0; i < ordered.size(); ++i)
+          out << "      " << i << "u,\n";
+        out << "    };\n"
+               "    if (pyc_module_pool::instance().workers() > 1) "
+               "pyc_module_pool::instance().run(pyc_tasks, pyc_task_dep);\n"
+               "    else if (pyc_work_executor_) {\n"
+               "      pyc_work_executor_->run(std::span<const gfsim::WorkItem>("
+               "pyc_tasks.data(), "
+            << ordered.size()
+            << "));\n"
+               "      pyc_work_executor_->run(std::span<const gfsim::WorkItem>("
+               "pyc_tasks.data() + "
+            << ordered.size() << ", " << ordered.size()
+            << "));\n"
+               "    } else for (auto task : pyc_tasks) "
+               "task.work(task.instance);\n";
+      } else if (modulePool)
+        out << "    if (pyc_module_pool::instance().workers() > 1) "
+               "pyc_module_pool::instance().run(pyc_tasks);\n"
+               "    else if (pyc_work_executor_) "
+               "pyc_work_executor_->run(pyc_tasks);\n"
+               "    else for (auto task : pyc_tasks) "
+               "task.work(task.instance);\n";
+      else
+        out << "    if (pyc_work_executor_) "
+               "pyc_work_executor_->run(pyc_tasks);\n"
+               "    else for (auto task : pyc_tasks) "
+               "task.work(task.instance);\n";
       statement();
     }
     tasksFinished = true;
@@ -255,6 +350,114 @@ private:
       if (current->parent == &scopes.front())
         return llvm::is_contained(delegated, current->occurrence);
     return false;
+  }
+  static uint64_t saturatingAdd(uint64_t a, uint64_t b) {
+    constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
+    return a > limit - b ? limit : a + b;
+  }
+  static uint64_t saturatingMul(uint64_t a, uint64_t b) {
+    constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
+    return a != 0 && b > limit / a ? limit : a * b;
+  }
+  // Table axes are lane planes: an operation over a table emits one step per
+  // element, so unresolved (symbolic) axes contribute a single step.
+  uint64_t tableLanes(Type type, const ac::HardwareBindings &bindings,
+                      Operation *site) {
+    uint64_t lanes = 1;
+    for (auto table = dyn_cast<ac::TableType>(type); table;
+         table = dyn_cast<ac::TableType>(table.getElementType()))
+      for (Attribute axis : table.getShape()) {
+        Attribute value = axis;
+        if (auto expression = dyn_cast<ac::StaticExprAttr>(axis)) {
+          auto evaluated = ctx.analysis.evaluateStatic(expression, bindings, site);
+          if (failed(evaluated))
+            continue;
+          value = *evaluated;
+        }
+        if (auto integer = dyn_cast<IntegerAttr>(value))
+          lanes = saturatingMul(lanes, integer.getInt());
+        else if (auto integer = dyn_cast<ac::MathIntAttr>(value)) {
+          llvm::APInt parsed;
+          if (!integer.getCanonicalValue().getAsInteger(10, parsed) &&
+              !parsed.isNegative() && parsed.getActiveBits() <= 63)
+            lanes = saturatingMul(lanes, parsed.getZExtValue());
+        }
+      }
+    return lanes;
+  }
+  uint64_t operationLanes(Operation &op, const ac::HardwareBindings &bindings) {
+    uint64_t lanes = 1;
+    for (Type type : op.getResultTypes())
+      lanes = std::max(lanes, tableLanes(type, bindings, &op));
+    for (Type type : op.getOperandTypes())
+      lanes = std::max(lanes, tableLanes(type, bindings, &op));
+    return lanes;
+  }
+  // Estimated dynamic Work steps: an operation counts once per lane of every
+  // enclosing collection and a child definition repeats that body per lane.
+  uint64_t subtreeCost(Region &region, const ac::HardwareBindings &bindings,
+                       uint64_t multiplicity,
+                       SmallVectorImpl<Operation *> &active) {
+    uint64_t cost = 0;
+    for (Block &block : region)
+      for (Operation &op : block) {
+        const uint64_t lanes = operationLanes(op, bindings);
+        cost = saturatingAdd(cost, saturatingMul(multiplicity, lanes));
+        if (isa<ac::InstanceOp, ac::CollectionOp>(op)) {
+          uint64_t children = 1;
+          if (auto collection = dyn_cast<ac::CollectionOp>(op)) {
+            auto extents = ctx.analysis.resolveShape(collection.getShape(),
+                                                     bindings, &op);
+            if (failed(extents))
+              continue;
+            for (uint64_t extent : *extents)
+              children = saturatingMul(children, extent);
+          }
+          auto child =
+              isa<ac::InstanceOp>(op)
+                  ? ctx.analysis.bindInstance(cast<ac::InstanceOp>(op), bindings)
+                  : ctx.analysis.bindInstance(cast<ac::CollectionOp>(op),
+                                              bindings);
+          if (failed(child))
+            continue;
+          auto *callee =
+              isa<ac::InstanceOp>(op)
+                  ? ctx.analysis.resolveCallee(cast<ac::InstanceOp>(op))
+                  : ctx.analysis.resolveCallee(cast<ac::CollectionOp>(op));
+          if (callee && callee->getNumRegions() != 0 &&
+              !llvm::is_contained(active, callee)) {
+            active.push_back(callee);
+            cost = saturatingAdd(
+                cost, subtreeCost(callee->getRegion(0), *child,
+                                  saturatingMul(multiplicity, children), active));
+            active.pop_back();
+          }
+          continue;
+        }
+        for (Region &nested : op.getRegions())
+          cost = saturatingAdd(
+              cost, subtreeCost(nested, bindings, saturatingMul(multiplicity, lanes),
+                                active));
+      }
+    return cost;
+  }
+  // A cost is definition-local, so one family of instances walks its body once.
+  uint64_t taskCost(Operation *task, Scope &root) {
+    auto instance = dyn_cast<ac::InstanceOp>(task);
+    auto *callee = instance ? ctx.analysis.resolveCallee(instance) : nullptr;
+    if (!callee || callee->getNumRegions() == 0)
+      return 0;
+    auto cached = costs.find(callee);
+    if (cached != costs.end())
+      return cached->second;
+    uint64_t cost = 0;
+    auto bindings = ctx.analysis.bindInstance(instance, root.bindings);
+    if (succeeded(bindings)) {
+      SmallVector<Operation *, 8> active{callee};
+      cost = subtreeCost(callee->getRegion(0), *bindings, 1, active);
+    }
+    costs[callee] = cost;
+    return cost;
   }
   FailureOr<std::string> id(StringRef raw, Operation *site) {
     return legalizeIdentifier(raw, [&] { return site->emitOpError(); });
@@ -1738,6 +1941,136 @@ private:
       auto iw = width(indexValue.getType(), s, op);
       if (failed(index) || failed(n) || failed(iw))
         return failure();
+      // A value lowered from `x % N` is bounded by N. Recognising the
+      // lowering shape (x - (x*reciprocal >> shift)*N) keeps the proof
+      // independent of whether the modulus survives canonicalization.
+      auto provenModBound = [&](Value value) -> std::optional<std::uint64_t> {
+        auto subtract = value.getDefiningOp<ac::BitsBinaryOp>();
+        if (!subtract || subtract->getNumOperands() != 2) {
+          pycIdxNote("index-not-binary");
+          return std::nullopt;
+        }
+        Value numerator = subtract->getOperand(0), tail = subtract->getOperand(1);
+        auto multiply = tail.getDefiningOp<ac::BitsBinaryOp>();
+        if (!multiply || multiply->getNumOperands() != 2) {
+          pycIdxNote("tail-not-binary");
+          return std::nullopt;
+        }
+        Value quotient, divisorValue;
+        for (Value operand : multiply->getOperands()) {
+          if (operand.getDefiningOp<ac::BitsConstantOp>())
+            divisorValue = operand;
+          else
+            quotient = operand;
+        }
+        if (!quotient || !divisorValue) {
+          pycIdxNote("no-constant-divisor");
+          return std::nullopt;
+        }
+        // The quotient must come from the same numerator; canonicalization can
+        // move the extract, so search a bounded depth instead of one hop.
+        bool derived = false;
+        SmallVector<Value, 8> pending{quotient};
+        for (unsigned step = 0; step < 24 && !pending.empty() && !derived; ++step) {
+          Value current = pending.pop_back_val();
+          if (current == numerator) {
+            derived = true;
+            break;
+          }
+          auto *definition = current.getDefiningOp();
+          if (!definition) continue;
+          if (auto resize = dyn_cast<ac::BitsResizeOp>(definition))
+            if (resize->getNumOperands() == 1 && resize->getOperand(0) == numerator) {
+              derived = true;
+              break;
+            }
+          if (isa<ac::BitsBinaryOp, ac::BitsExtractOp, ac::BitsResizeOp>(definition))
+            for (Value operand : definition->getOperands()) pending.push_back(operand);
+        }
+        if (!derived) {
+          pycIdxNote("quotient-not-from-numerator");
+          return std::nullopt;
+        }
+        auto constant = divisorValue.getDefiningOp<ac::BitsConstantOp>();
+        if (!constant) {
+          pycIdxNote("divisor-not-constant-op");
+          return std::nullopt;
+        }
+        auto expression = dyn_cast<ac::StaticExprAttr>(constant->getAttr("value"));
+        if (!expression) {
+          pycIdxNote("divisor-attr-not-static");
+          return std::nullopt;
+        }
+        auto evaluated = ctx.analysis.evaluateStatic(expression, s.bindings, op);
+        if (failed(evaluated)) {
+          pycIdxNote("divisor-not-evaluable");
+          return std::nullopt;
+        }
+        std::uint64_t divisorBound = 0;
+        bool divisorKnown = false;
+        if (auto integer = dyn_cast<IntegerAttr>(*evaluated)) {
+          divisorBound = integer.getValue().getZExtValue();
+          divisorKnown = true;
+        } else if (auto mathInt = dyn_cast<ac::MathIntAttr>(*evaluated)) {
+          llvm::StringRef text = mathInt.getCanonicalValue();
+          std::uint64_t parsed = 0;
+          if (!text.getAsInteger(10, parsed)) {
+            divisorBound = parsed;
+            divisorKnown = true;
+          }
+        }
+        if (!divisorKnown) {
+          pycIdxNote("divisor-not-integer");
+          return std::nullopt;
+        }
+        const std::uint64_t bound = divisorBound;
+        if (bound == 0) {
+          pycIdxNote("zero-divisor");
+          return std::nullopt;
+        }
+        pycIdxNote("proved");
+        return bound;
+      };
+      if (::getenv("PYC_IDX_DEBUG")) {
+        if (FILE *log = pycIdxLog()) {
+          auto *definition = indexValue.getDefiningOp();
+          std::string text =
+              definition ? definition->getName().getStringRef().str() : "arg";
+          if (definition)
+            if (auto attr = definition->getAttr("opcode"))
+              text += ":" + llvm::cast<StringAttr>(attr).getValue().str();
+          ::fprintf(log, "SITE index=%s nops=%d bound=%s extent=%s\n",
+                    text.c_str(), definition ? definition->getNumOperands() : 0,
+                    provenModBound(indexValue) ? "hit" : "miss", n->c_str());
+        }
+      }
+      // The check is redundant when the index cannot exceed the extent: a
+      // lowered modulus with N <= extent, or a literal index inside range.
+      bool indexInRange = false;
+      std::optional<std::uint64_t> extentValue;
+      if (auto table = dyn_cast<ac::TableType>(tableInput.getType()))
+        if (table.getShape().size() == 1) {
+          auto extentValueEval = ctx.analysis.evaluateStatic(
+              cast<ac::StaticExprAttr>(table.getShape()[0]), s.bindings, op);
+          if (succeeded(extentValueEval))
+            extentValue = pycIdxMagnitude(*extentValueEval);
+        }
+      if (extentValue) {
+        if (auto bound = provenModBound(indexValue))
+          indexInRange = *extentValue >= *bound;
+        if (!indexInRange)
+          if (auto constant = indexValue.getDefiningOp<ac::BitsConstantOp>()) {
+            auto expression =
+                dyn_cast<ac::StaticExprAttr>(constant->getAttr("value"));
+            if (expression) {
+              auto literal =
+                  ctx.analysis.evaluateStatic(expression, s.bindings, op);
+              if (succeeded(literal))
+                if (auto value = pycIdxMagnitude(*literal))
+                  indexInRange = *extentValue > *value;
+            }
+          }
+      }
       if (known) {
         // An out-of-range lookup yields X. Admit this plan only when the
         // closed extent covers every value representable by the index.
@@ -1778,9 +2111,26 @@ private:
             << range << ");\n";
         return *result;
       }
+
       auto input = emit(s, tableInput, path);
       if (failed(input))
         return failure();
+      if (indexInRange) {
+        out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
+            << "; ++pyc_lane) {\n      auto pyc_index = " << *index
+            << ".element(pyc_lane);\n      for (std::size_t pyc_field = 0; "
+               "pyc_field < ("
+            << resultPlan->count << "); ++pyc_field) {\n        " << *result
+            << ".element(pyc_lane * (" << resultPlan->count
+            << ") + pyc_field) = gfsim::wire<" << *p
+            << ">::unknown();\n        if (pyc_index.packed().isFullyKnown()) "
+            << *result << ".element(pyc_lane * (" << resultPlan->count
+            << ") + pyc_field) = " << *input
+            << ".element((pyc_lane * (" << *n << ") + pyc_index"
+            << ".packed().value().value()) * (" << resultPlan->count
+            << ") + pyc_field);\n      }\n    }\n";
+        return *result;
+      }
       out << "    for (std::size_t pyc_lane = 0; pyc_lane < " << s.count
           << "; ++pyc_lane) {\n      auto pyc_range = " << range
           << ";\n      for (std::size_t pyc_field = 0; pyc_field < ("
@@ -1997,6 +2347,7 @@ private:
   llvm::StringSet<> constantScalars;
   bool tasksFinished = false;
   SmallVector<Operation *> delegated;
+  llvm::DenseMap<Operation *, uint64_t> costs;
   std::deque<Scope> scopes, regionScopes;
   SmallVector<Leaf> storage;
   SmallVector<Node> memo, active;
@@ -2282,21 +2633,42 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
         << " + pyc_site, pyc_value, pyc_event_bool, pyc_valid, pyc_path, "
            "pyc_sink_->system->cycle());\n"
            "  }\n";
+  // Children that Work already delegates own all of their state, so their
+  // Xfer commits are independent and can share the same pool. Only built when
+  // a parallel depth is set, with the same level gate Work uses; otherwise
+  // the emitted Xfer is unchanged.
+  SmallVector<Operation *> xferDelegated;
+  if (const unsigned xferDepth = HardwareEmitContext::parallelDepth();
+      xferDepth > 0 && ctx.parallelLevel(definition) < xferDepth) {
+    auto partitions = ctx.analysis.getIndependentWorkSubtrees(definition);
+    if (failed(partitions))
+      return failure();
+    xferDelegated = std::move(*partitions);
+  }
+  // PYC_XFER_PIPELINE turns the two batches into one dependency-gated table, so
+  // a child's Xfer may run as soon as that child's Work finished.
+  const bool pipelineBatch =
+      cppXferPipelineEnabled() && xferDelegated.size() >= 2;
   std::string workBody;
   llvm::raw_string_ostream workStream(workBody);
   WorkEmitter work(ctx, definition, workStream, false, nullptr, true);
+  work.pipelineXfer = pipelineBatch ? &xferDelegated : nullptr;
   auto emitted = work.run();
   if (failed(emitted) && !work.needsOutlining())
     return failure();
   if (work.needsOutlining() ||
       workBody.size() > CppWorkOutlining::outlineTriggerBytes) {
     CppWorkOutlining outline;
-    if (failed(WorkEmitter::emitOutlined(ctx, definition, outline)))
+    if (failed(WorkEmitter::emitOutlined(ctx, definition, outline, false,
+                                         pipelineBatch ? &xferDelegated
+                                                       : nullptr)))
       return failure();
     std::string guard;
     if (!observes && !causal) {
       CppWorkOutlining knownOutline;
-      auto known = WorkEmitter::emitOutlined(ctx, definition, knownOutline, true);
+      auto known = WorkEmitter::emitOutlined(ctx, definition, knownOutline, true,
+                                             pipelineBatch ? &xferDelegated
+                                                           : nullptr);
       if (succeeded(known)) {
         guard = *known;
         if (guard.empty())
@@ -2380,8 +2752,15 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
            "    pyc_clear_check_snapshots();\n  }\n"
            "  void pyc_discard_macrostep() noexcept { DiscardNext(); }\n";
   }
+  // The pipeline table commits a child before the system-level Precheck runs,
+  // so the clear that guards Precheck stays in Xfer rather than in the commit.
+  const bool splitCommit = cppXferPipelineEnabled();
   for (StringRef method : {"Xfer", "DiscardNext"}) {
-    out << "  void " << method << "() noexcept {\n";
+    const bool commitBody = method == "Xfer" && splitCommit;
+    out << "  void ";
+    out << (commitBody ? StringRef("pyc_xfer_commit") : method);
+    out << "() noexcept {\n";
+    SmallVector<const ChildInfo *> xferBatch;
     if (method == "Xfer" && causal)
       out << "    if (pyc_macrostep_active_) { pyc_publish_macrostep(); return; }\n";
     if (method == "DiscardNext") {
@@ -2395,6 +2774,11 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
     }
     for (auto &child : *children) {
       if (!child.leaf) {
+        if (method == "Xfer" && xferDelegated.size() >= 2 &&
+            llvm::is_contained(xferDelegated, child.op)) {
+          xferBatch.push_back(&child);
+          continue;
+        }
         out << "    " << child.name << "->" << method << "();\n";
         continue;
       }
@@ -2434,11 +2818,30 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
             << child.type << "::Outputs" << result << "; });\n";
       }
     }
+    if (!xferBatch.empty() && !pipelineBatch) {
+      out << "    std::array<gfsim::WorkItem, " << xferBatch.size()
+          << "> pyc_xfer_tasks{{\n";
+      for (const ChildInfo *child : xferBatch)
+        out << "      {" << child->name << ".get(), +[](void *instance) { "
+            << "static_cast<typename decltype(" << child->name
+            << ")::element_type *>(instance)->Xfer(); }},\n";
+      out << "    }};\n"
+             "    if (pyc_module_pool::instance().workers() > 1) "
+             "pyc_module_pool::instance().run(pyc_xfer_tasks);\n"
+             "    else if (pyc_work_executor_) "
+             "pyc_work_executor_->run(pyc_xfer_tasks);\n"
+             "    else for (auto task : pyc_xfer_tasks) "
+             "task.work(task.instance);\n";
+    }
     if (method == "Xfer") {
       emitCppSamplingXfer(ctx, definition, out);
-      out << "    pyc_clear_check_snapshots();\n";
+      if (!commitBody)
+        out << "    pyc_clear_check_snapshots();\n";
     }
     out << "  }\n";
+    if (commitBody)
+      out << "  void Xfer() noexcept {\n    pyc_xfer_commit();\n"
+             "    pyc_clear_check_snapshots();\n  }\n";
   }
   out << "  void Reset() noexcept {\n";
   if (causal)
