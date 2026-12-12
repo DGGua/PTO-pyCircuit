@@ -54,51 +54,53 @@ from mt_bench.groups_flat import GroupA, GroupB, GroupC
 
 # Flat delegation view: the 42 leaves are top-level instances because the
 # compiler only delegates a module's direct children. The 3 group modules
-# aggregate their outputs and own the group counters.
+# aggregate their outputs and own the group counters. The consume Rule also
+# folds every register-backed snapshot output, so the parent Work reads child
+# register q values after the pool batch.
 @ac.module
 def MTBenchTop(seed: ac.u32) -> ac.u32:
-    a00 = Leaf00(seed ^ 2654435769)
-    a01 = Leaf01(seed ^ 1013904242)
-    a02 = Leaf02(seed ^ 3668340011)
-    a03 = Leaf03(seed ^ 2027808484)
-    a04 = Leaf04(seed ^ 387276957)
-    a05 = Leaf05(seed ^ 3041712726)
-    a06 = Leaf06(seed ^ 1401181199)
-    a07 = Leaf07(seed ^ 4055616968)
-    a08 = Leaf08(seed ^ 2415085441)
-    a09 = Leaf09(seed ^ 774553914)
-    b00 = Leaf10(seed ^ 3428989683)
-    b01 = Leaf11(seed ^ 1788458156)
-    b02 = Leaf12(seed ^ 147926629)
-    b03 = Leaf13(seed ^ 2802362398)
-    b04 = Leaf14(seed ^ 1161830871)
-    b05 = Leaf15(seed ^ 3816266640)
-    b06 = Leaf16(seed ^ 2175735113)
-    b07 = Leaf17(seed ^ 535203586)
-    b08 = Leaf18(seed ^ 3189639355)
-    b09 = Leaf19(seed ^ 1549107828)
-    b10 = Leaf20(seed ^ 4203543597)
-    b11 = Leaf21(seed ^ 2563012070)
-    c00 = Leaf22(seed ^ 922480543)
-    c01 = Leaf23(seed ^ 3576916312)
-    c02 = Leaf24(seed ^ 1936384785)
-    c03 = Leaf25(seed ^ 295853258)
-    c04 = Leaf26(seed ^ 2950289027)
-    c05 = Leaf27(seed ^ 1309757500)
-    c06 = Leaf28(seed ^ 3964193269)
-    c07 = Leaf29(seed ^ 2323661742)
-    c08 = Leaf30(seed ^ 683130215)
-    c09 = Leaf31(seed ^ 3337565984)
-    c10 = Leaf32(seed ^ 1697034457)
-    c11 = Leaf33(seed ^ 56502930)
-    c12 = Leaf34(seed ^ 2710938699)
-    c13 = Leaf35(seed ^ 1070407172)
-    c14 = Leaf36(seed ^ 3724842941)
-    c15 = Leaf37(seed ^ 2084311414)
-    c16 = Leaf38(seed ^ 443779887)
-    c17 = Leaf39(seed ^ 3098215656)
-    c18 = Leaf40(seed ^ 1457684129)
-    c19 = Leaf41(seed ^ 4112119898)
+    a00, a00_snap = Leaf00(seed ^ 2654435769)
+    a01, a01_snap = Leaf01(seed ^ 1013904242)
+    a02, a02_snap = Leaf02(seed ^ 3668340011)
+    a03, a03_snap = Leaf03(seed ^ 2027808484)
+    a04, a04_snap = Leaf04(seed ^ 387276957)
+    a05, a05_snap = Leaf05(seed ^ 3041712726)
+    a06, a06_snap = Leaf06(seed ^ 1401181199)
+    a07, a07_snap = Leaf07(seed ^ 4055616968)
+    a08, a08_snap = Leaf08(seed ^ 2415085441)
+    a09, a09_snap = Leaf09(seed ^ 774553914)
+    b00, b00_snap = Leaf10(seed ^ 3428989683)
+    b01, b01_snap = Leaf11(seed ^ 1788458156)
+    b02, b02_snap = Leaf12(seed ^ 147926629)
+    b03, b03_snap = Leaf13(seed ^ 2802362398)
+    b04, b04_snap = Leaf14(seed ^ 1161830871)
+    b05, b05_snap = Leaf15(seed ^ 3816266640)
+    b06, b06_snap = Leaf16(seed ^ 2175735113)
+    b07, b07_snap = Leaf17(seed ^ 535203586)
+    b08, b08_snap = Leaf18(seed ^ 3189639355)
+    b09, b09_snap = Leaf19(seed ^ 1549107828)
+    b10, b10_snap = Leaf20(seed ^ 4203543597)
+    b11, b11_snap = Leaf21(seed ^ 2563012070)
+    c00, c00_snap = Leaf22(seed ^ 922480543)
+    c01, c01_snap = Leaf23(seed ^ 3576916312)
+    c02, c02_snap = Leaf24(seed ^ 1936384785)
+    c03, c03_snap = Leaf25(seed ^ 295853258)
+    c04, c04_snap = Leaf26(seed ^ 2950289027)
+    c05, c05_snap = Leaf27(seed ^ 1309757500)
+    c06, c06_snap = Leaf28(seed ^ 3964193269)
+    c07, c07_snap = Leaf29(seed ^ 2323661742)
+    c08, c08_snap = Leaf30(seed ^ 683130215)
+    c09, c09_snap = Leaf31(seed ^ 3337565984)
+    c10, c10_snap = Leaf32(seed ^ 1697034457)
+    c11, c11_snap = Leaf33(seed ^ 56502930)
+    c12, c12_snap = Leaf34(seed ^ 2710938699)
+    c13, c13_snap = Leaf35(seed ^ 1070407172)
+    c14, c14_snap = Leaf36(seed ^ 3724842941)
+    c15, c15_snap = Leaf37(seed ^ 2084311414)
+    c16, c16_snap = Leaf38(seed ^ 443779887)
+    c17, c17_snap = Leaf39(seed ^ 3098215656)
+    c18, c18_snap = Leaf40(seed ^ 1457684129)
+    c19, c19_snap = Leaf41(seed ^ 4112119898)
     ga = GroupA(
         seed,
         a00,
@@ -155,6 +157,10 @@ def MTBenchTop(seed: ac.u32) -> ac.u32:
     @ac.rule
     def consume() -> ac.u32:
         mixed: ac.u32 = (ga * 3) ^ (gb * 5) ^ (gc * 7)
+        # fmt: off
+        snapshot: ac.u32 = ((((((a00_snap ^ a01_snap) ^ (a02_snap ^ a03_snap)) ^ ((a04_snap ^ a05_snap) ^ (a06_snap ^ a07_snap))) ^ (((a08_snap ^ a09_snap) ^ (b00_snap ^ b01_snap)) ^ ((b02_snap ^ b03_snap) ^ (b04_snap ^ b05_snap)))) ^ ((((b06_snap ^ b07_snap) ^ (b08_snap ^ b09_snap)) ^ ((b10_snap ^ b11_snap) ^ (c00_snap ^ c01_snap))) ^ (((c02_snap ^ c03_snap) ^ (c04_snap ^ c05_snap)) ^ ((c06_snap ^ c07_snap) ^ (c08_snap ^ c09_snap))))) ^ ((((c10_snap ^ c11_snap) ^ (c12_snap ^ c13_snap)) ^ ((c14_snap ^ c15_snap) ^ (c16_snap ^ c17_snap))) ^ (c18_snap ^ c19_snap)))
+        # fmt: on
+        mixed = mixed ^ snapshot
         digest = digest * 1664525 + mixed + 1013904223
         return digest
 

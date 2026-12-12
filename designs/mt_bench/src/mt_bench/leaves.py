@@ -7,10 +7,11 @@ import pycircuit as ac
 
 # leaf 0: 640-entry private table
 @ac.module
-def Leaf00(seed: ac.u32) -> ac.u32:
+def Leaf00(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[640, ac.u8](init=11)
     pos: ac.u32 = 0
     acc: ac.u32 = 2654435761
+    snap: ac.u32 = 2246822507
 
     @ac.rule
     def step() -> ac.u32:
@@ -19,19 +20,21 @@ def Leaf00(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 1: 622-entry private table
 @ac.module
-def Leaf01(seed: ac.u32) -> ac.u32:
+def Leaf01(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[622, ac.u8](init=48)
     pos: ac.u32 = 0
     acc: ac.u32 = 1013904226
+    snap: ac.u32 = 198677718
 
     @ac.rule
     def step() -> ac.u32:
@@ -40,19 +43,21 @@ def Leaf01(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 2: 605-entry private table
 @ac.module
-def Leaf02(seed: ac.u32) -> ac.u32:
+def Leaf02(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[605, ac.u8](init=85)
     pos: ac.u32 = 0
     acc: ac.u32 = 3668339987
+    snap: ac.u32 = 2445500225
 
     @ac.rule
     def step() -> ac.u32:
@@ -61,19 +66,21 @@ def Leaf02(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 3: 588-entry private table
 @ac.module
-def Leaf03(seed: ac.u32) -> ac.u32:
+def Leaf03(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[588, ac.u8](init=122)
     pos: ac.u32 = 0
     acc: ac.u32 = 2027808452
+    snap: ac.u32 = 397355436
 
     @ac.rule
     def step() -> ac.u32:
@@ -82,19 +89,21 @@ def Leaf03(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 4: 572-entry private table
 @ac.module
-def Leaf04(seed: ac.u32) -> ac.u32:
+def Leaf04(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[572, ac.u8](init=159)
     pos: ac.u32 = 0
     acc: ac.u32 = 387276917
+    snap: ac.u32 = 2644177943
 
     @ac.rule
     def step() -> ac.u32:
@@ -103,19 +112,21 @@ def Leaf04(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 5: 556-entry private table
 @ac.module
-def Leaf05(seed: ac.u32) -> ac.u32:
+def Leaf05(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[556, ac.u8](init=196)
     pos: ac.u32 = 0
     acc: ac.u32 = 3041712678
+    snap: ac.u32 = 596033154
 
     @ac.rule
     def step() -> ac.u32:
@@ -124,19 +135,21 @@ def Leaf05(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 6: 541-entry private table
 @ac.module
-def Leaf06(seed: ac.u32) -> ac.u32:
+def Leaf06(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[541, ac.u8](init=233)
     pos: ac.u32 = 0
     acc: ac.u32 = 1401181143
+    snap: ac.u32 = 2842855661
 
     @ac.rule
     def step() -> ac.u32:
@@ -145,19 +158,21 @@ def Leaf06(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 7: 526-entry private table
 @ac.module
-def Leaf07(seed: ac.u32) -> ac.u32:
+def Leaf07(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[526, ac.u8](init=14)
     pos: ac.u32 = 0
     acc: ac.u32 = 4055616904
+    snap: ac.u32 = 794710872
 
     @ac.rule
     def step() -> ac.u32:
@@ -166,19 +181,21 @@ def Leaf07(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 8: 511-entry private table
 @ac.module
-def Leaf08(seed: ac.u32) -> ac.u32:
+def Leaf08(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[511, ac.u8](init=51)
     pos: ac.u32 = 0
     acc: ac.u32 = 2415085369
+    snap: ac.u32 = 3041533379
 
     @ac.rule
     def step() -> ac.u32:
@@ -187,19 +204,21 @@ def Leaf08(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 9: 497-entry private table
 @ac.module
-def Leaf09(seed: ac.u32) -> ac.u32:
+def Leaf09(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[497, ac.u8](init=88)
     pos: ac.u32 = 0
     acc: ac.u32 = 774553834
+    snap: ac.u32 = 993388590
 
     @ac.rule
     def step() -> ac.u32:
@@ -208,19 +227,21 @@ def Leaf09(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 10: 483-entry private table
 @ac.module
-def Leaf10(seed: ac.u32) -> ac.u32:
+def Leaf10(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[483, ac.u8](init=125)
     pos: ac.u32 = 0
     acc: ac.u32 = 3428989595
+    snap: ac.u32 = 3240211097
 
     @ac.rule
     def step() -> ac.u32:
@@ -229,19 +250,21 @@ def Leaf10(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 11: 470-entry private table
 @ac.module
-def Leaf11(seed: ac.u32) -> ac.u32:
+def Leaf11(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[470, ac.u8](init=162)
     pos: ac.u32 = 0
     acc: ac.u32 = 1788458060
+    snap: ac.u32 = 1192066308
 
     @ac.rule
     def step() -> ac.u32:
@@ -250,19 +273,21 @@ def Leaf11(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 12: 457-entry private table
 @ac.module
-def Leaf12(seed: ac.u32) -> ac.u32:
+def Leaf12(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[457, ac.u8](init=199)
     pos: ac.u32 = 0
     acc: ac.u32 = 147926525
+    snap: ac.u32 = 3438888815
 
     @ac.rule
     def step() -> ac.u32:
@@ -271,19 +296,21 @@ def Leaf12(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 13: 444-entry private table
 @ac.module
-def Leaf13(seed: ac.u32) -> ac.u32:
+def Leaf13(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[444, ac.u8](init=236)
     pos: ac.u32 = 0
     acc: ac.u32 = 2802362286
+    snap: ac.u32 = 1390744026
 
     @ac.rule
     def step() -> ac.u32:
@@ -292,19 +319,21 @@ def Leaf13(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 14: 432-entry private table
 @ac.module
-def Leaf14(seed: ac.u32) -> ac.u32:
+def Leaf14(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[432, ac.u8](init=17)
     pos: ac.u32 = 0
     acc: ac.u32 = 1161830751
+    snap: ac.u32 = 3637566533
 
     @ac.rule
     def step() -> ac.u32:
@@ -313,19 +342,21 @@ def Leaf14(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 15: 420-entry private table
 @ac.module
-def Leaf15(seed: ac.u32) -> ac.u32:
+def Leaf15(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[420, ac.u8](init=54)
     pos: ac.u32 = 0
     acc: ac.u32 = 3816266512
+    snap: ac.u32 = 1589421744
 
     @ac.rule
     def step() -> ac.u32:
@@ -334,19 +365,21 @@ def Leaf15(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 16: 408-entry private table
 @ac.module
-def Leaf16(seed: ac.u32) -> ac.u32:
+def Leaf16(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[408, ac.u8](init=91)
     pos: ac.u32 = 0
     acc: ac.u32 = 2175734977
+    snap: ac.u32 = 3836244251
 
     @ac.rule
     def step() -> ac.u32:
@@ -355,19 +388,21 @@ def Leaf16(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 17: 397-entry private table
 @ac.module
-def Leaf17(seed: ac.u32) -> ac.u32:
+def Leaf17(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[397, ac.u8](init=128)
     pos: ac.u32 = 0
     acc: ac.u32 = 535203442
+    snap: ac.u32 = 1788099462
 
     @ac.rule
     def step() -> ac.u32:
@@ -376,19 +411,21 @@ def Leaf17(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 18: 386-entry private table
 @ac.module
-def Leaf18(seed: ac.u32) -> ac.u32:
+def Leaf18(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[386, ac.u8](init=165)
     pos: ac.u32 = 0
     acc: ac.u32 = 3189639203
+    snap: ac.u32 = 4034921969
 
     @ac.rule
     def step() -> ac.u32:
@@ -397,19 +434,21 @@ def Leaf18(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 19: 375-entry private table
 @ac.module
-def Leaf19(seed: ac.u32) -> ac.u32:
+def Leaf19(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[375, ac.u8](init=202)
     pos: ac.u32 = 0
     acc: ac.u32 = 1549107668
+    snap: ac.u32 = 1986777180
 
     @ac.rule
     def step() -> ac.u32:
@@ -418,19 +457,21 @@ def Leaf19(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 20: 365-entry private table
 @ac.module
-def Leaf20(seed: ac.u32) -> ac.u32:
+def Leaf20(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[365, ac.u8](init=239)
     pos: ac.u32 = 0
     acc: ac.u32 = 4203543429
+    snap: ac.u32 = 4233599687
 
     @ac.rule
     def step() -> ac.u32:
@@ -439,19 +480,21 @@ def Leaf20(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 21: 355-entry private table
 @ac.module
-def Leaf21(seed: ac.u32) -> ac.u32:
+def Leaf21(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[355, ac.u8](init=20)
     pos: ac.u32 = 0
     acc: ac.u32 = 2563011894
+    snap: ac.u32 = 2185454898
 
     @ac.rule
     def step() -> ac.u32:
@@ -460,19 +503,21 @@ def Leaf21(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 22: 345-entry private table
 @ac.module
-def Leaf22(seed: ac.u32) -> ac.u32:
+def Leaf22(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[345, ac.u8](init=57)
     pos: ac.u32 = 0
     acc: ac.u32 = 922480359
+    snap: ac.u32 = 137310109
 
     @ac.rule
     def step() -> ac.u32:
@@ -481,19 +526,21 @@ def Leaf22(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 23: 335-entry private table
 @ac.module
-def Leaf23(seed: ac.u32) -> ac.u32:
+def Leaf23(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[335, ac.u8](init=94)
     pos: ac.u32 = 0
     acc: ac.u32 = 3576916120
+    snap: ac.u32 = 2384132616
 
     @ac.rule
     def step() -> ac.u32:
@@ -502,19 +549,21 @@ def Leaf23(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 24: 326-entry private table
 @ac.module
-def Leaf24(seed: ac.u32) -> ac.u32:
+def Leaf24(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[326, ac.u8](init=131)
     pos: ac.u32 = 0
     acc: ac.u32 = 1936384585
+    snap: ac.u32 = 335987827
 
     @ac.rule
     def step() -> ac.u32:
@@ -523,19 +572,21 @@ def Leaf24(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 25: 317-entry private table
 @ac.module
-def Leaf25(seed: ac.u32) -> ac.u32:
+def Leaf25(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[317, ac.u8](init=168)
     pos: ac.u32 = 0
     acc: ac.u32 = 295853050
+    snap: ac.u32 = 2582810334
 
     @ac.rule
     def step() -> ac.u32:
@@ -544,19 +595,21 @@ def Leaf25(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 26: 308-entry private table
 @ac.module
-def Leaf26(seed: ac.u32) -> ac.u32:
+def Leaf26(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[308, ac.u8](init=205)
     pos: ac.u32 = 0
     acc: ac.u32 = 2950288811
+    snap: ac.u32 = 534665545
 
     @ac.rule
     def step() -> ac.u32:
@@ -565,19 +618,21 @@ def Leaf26(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 27: 299-entry private table
 @ac.module
-def Leaf27(seed: ac.u32) -> ac.u32:
+def Leaf27(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[299, ac.u8](init=242)
     pos: ac.u32 = 0
     acc: ac.u32 = 1309757276
+    snap: ac.u32 = 2781488052
 
     @ac.rule
     def step() -> ac.u32:
@@ -586,19 +641,21 @@ def Leaf27(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 28: 291-entry private table
 @ac.module
-def Leaf28(seed: ac.u32) -> ac.u32:
+def Leaf28(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[291, ac.u8](init=23)
     pos: ac.u32 = 0
     acc: ac.u32 = 3964193037
+    snap: ac.u32 = 733343263
 
     @ac.rule
     def step() -> ac.u32:
@@ -607,19 +664,21 @@ def Leaf28(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 29: 283-entry private table
 @ac.module
-def Leaf29(seed: ac.u32) -> ac.u32:
+def Leaf29(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[283, ac.u8](init=60)
     pos: ac.u32 = 0
     acc: ac.u32 = 2323661502
+    snap: ac.u32 = 2980165770
 
     @ac.rule
     def step() -> ac.u32:
@@ -628,19 +687,21 @@ def Leaf29(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 30: 275-entry private table
 @ac.module
-def Leaf30(seed: ac.u32) -> ac.u32:
+def Leaf30(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[275, ac.u8](init=97)
     pos: ac.u32 = 0
     acc: ac.u32 = 683129967
+    snap: ac.u32 = 932020981
 
     @ac.rule
     def step() -> ac.u32:
@@ -649,19 +710,21 @@ def Leaf30(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 31: 268-entry private table
 @ac.module
-def Leaf31(seed: ac.u32) -> ac.u32:
+def Leaf31(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[268, ac.u8](init=134)
     pos: ac.u32 = 0
     acc: ac.u32 = 3337565728
+    snap: ac.u32 = 3178843488
 
     @ac.rule
     def step() -> ac.u32:
@@ -670,19 +733,21 @@ def Leaf31(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 32: 260-entry private table
 @ac.module
-def Leaf32(seed: ac.u32) -> ac.u32:
+def Leaf32(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[260, ac.u8](init=171)
     pos: ac.u32 = 0
     acc: ac.u32 = 1697034193
+    snap: ac.u32 = 1130698699
 
     @ac.rule
     def step() -> ac.u32:
@@ -691,19 +756,21 @@ def Leaf32(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 33: 253-entry private table
 @ac.module
-def Leaf33(seed: ac.u32) -> ac.u32:
+def Leaf33(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[253, ac.u8](init=208)
     pos: ac.u32 = 0
     acc: ac.u32 = 56502658
+    snap: ac.u32 = 3377521206
 
     @ac.rule
     def step() -> ac.u32:
@@ -712,19 +779,21 @@ def Leaf33(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 34: 246-entry private table
 @ac.module
-def Leaf34(seed: ac.u32) -> ac.u32:
+def Leaf34(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[246, ac.u8](init=245)
     pos: ac.u32 = 0
     acc: ac.u32 = 2710938419
+    snap: ac.u32 = 1329376417
 
     @ac.rule
     def step() -> ac.u32:
@@ -733,19 +802,21 @@ def Leaf34(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 35: 239-entry private table
 @ac.module
-def Leaf35(seed: ac.u32) -> ac.u32:
+def Leaf35(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[239, ac.u8](init=26)
     pos: ac.u32 = 0
     acc: ac.u32 = 1070406884
+    snap: ac.u32 = 3576198924
 
     @ac.rule
     def step() -> ac.u32:
@@ -754,19 +825,21 @@ def Leaf35(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 36: 233-entry private table
 @ac.module
-def Leaf36(seed: ac.u32) -> ac.u32:
+def Leaf36(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[233, ac.u8](init=63)
     pos: ac.u32 = 0
     acc: ac.u32 = 3724842645
+    snap: ac.u32 = 1528054135
 
     @ac.rule
     def step() -> ac.u32:
@@ -775,19 +848,21 @@ def Leaf36(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 37: 226-entry private table
 @ac.module
-def Leaf37(seed: ac.u32) -> ac.u32:
+def Leaf37(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[226, ac.u8](init=100)
     pos: ac.u32 = 0
     acc: ac.u32 = 2084311110
+    snap: ac.u32 = 3774876642
 
     @ac.rule
     def step() -> ac.u32:
@@ -796,19 +871,21 @@ def Leaf37(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 38: 220-entry private table
 @ac.module
-def Leaf38(seed: ac.u32) -> ac.u32:
+def Leaf38(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[220, ac.u8](init=137)
     pos: ac.u32 = 0
     acc: ac.u32 = 443779575
+    snap: ac.u32 = 1726731853
 
     @ac.rule
     def step() -> ac.u32:
@@ -817,19 +894,21 @@ def Leaf38(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 39: 214-entry private table
 @ac.module
-def Leaf39(seed: ac.u32) -> ac.u32:
+def Leaf39(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[214, ac.u8](init=174)
     pos: ac.u32 = 0
     acc: ac.u32 = 3098215336
+    snap: ac.u32 = 3973554360
 
     @ac.rule
     def step() -> ac.u32:
@@ -838,19 +917,21 @@ def Leaf39(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 40: 208-entry private table
 @ac.module
-def Leaf40(seed: ac.u32) -> ac.u32:
+def Leaf40(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[208, ac.u8](init=211)
     pos: ac.u32 = 0
     acc: ac.u32 = 1457683801
+    snap: ac.u32 = 1925409571
 
     @ac.rule
     def step() -> ac.u32:
@@ -859,19 +940,21 @@ def Leaf40(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap
 
 
 # leaf 41: 202-entry private table
 @ac.module
-def Leaf41(seed: ac.u32) -> ac.u32:
+def Leaf41(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
     tbl = ac.table[202, ac.u8](init=248)
     pos: ac.u32 = 0
     acc: ac.u32 = 4112119562
+    snap: ac.u32 = 4172232078
 
     @ac.rule
     def step() -> ac.u32:
@@ -880,8 +963,9 @@ def Leaf41(seed: ac.u32) -> ac.u32:
         v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])
         tbl[idx] = v
         v32: ac.u32 = v
+        snap = acc + 1
         acc = acc * 1664525 + v32 + 1013904223
         pos = pos + 1
         return acc
 
-    return step
+    return step, snap

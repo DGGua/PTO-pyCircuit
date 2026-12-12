@@ -1,8 +1,9 @@
 """Independent Python oracle for the mt_bench hash chain.
 
-Reproduces the leaf read-modify-write, the group xor tree and the top hash,
-without looking at the simulator output. The observable is the per-cycle u32
-value that bench_driver samples after the clock-high Step.
+Reproduces the leaf read-modify-write, the register-backed snapshot output, the
+group xor tree and the top hash, without looking at the simulator output. The
+observable is the per-cycle u32 value that bench_driver samples after the
+clock-high Step.
 
     python3 tools/reference_model.py --cycles 128 --out /tmp/ref.bin
 """
@@ -23,6 +24,7 @@ from plan import (  # noqa: E402
     leaf_init,
     leaf_salt,
     leaf_seed,
+    leaf_snap_init,
 )
 
 MASK32 = 0xFFFFFFFF
@@ -38,15 +40,26 @@ class Leaf:
         self.table = [leaf_init(index)] * self.size
         self.pos = 0
         self.acc = leaf_seed(index)
+        self.snap = leaf_snap_init(index)
 
     def work(self, seed):
+        """Return (acc_next, snap_q) and commit the next register state.
+
+        Work observes committed q values: the group accumulator is the next
+        acc, while the `snap` output port is the old q of the snapshot
+        register. The snapshot register itself takes acc_q + 1.
+        """
         idx = self.pos % self.size
         value = self.table[idx]
         value = rotl8(value, 3) ^ (((seed & 0xFF) + (self.pos & 0xFF)) & 0xFF)
         self.table[idx] = value
-        self.acc = (self.acc * 1664525 + value + 1013904223) & MASK32
+        acc_q = self.acc
+        snap_q = self.snap
+        acc_next = (acc_q * 1664525 + value + 1013904223) & MASK32
+        self.snap = (acc_q + 1) & MASK32
+        self.acc = acc_next
         self.pos += 1
-        return self.acc
+        return acc_next, snap_q
 
 
 def xor_tree(values):
@@ -67,15 +80,18 @@ def run(cycles, commits_per_cycle=1):
     for cycle in range(cycles):
         seed = (0x9E3779B9 * (cycle + 1) + 0x12345678) & MASK32
         mixed = 0
+        snapshots = 0
         for name, group in members.items():
             values = []
             for index in group:
                 value = 0
+                snap = 0
                 for _ in range(commits_per_cycle):
-                    value = leaves[index].work((seed ^ leaf_salt(index)) & MASK32)
+                    value, snap = leaves[index].work((seed ^ leaf_salt(index)) & MASK32)
                 values.append(value)
+                snapshots ^= snap
             mixed ^= (xor_tree(values) ^ seed) * {"A": 3, "B": 5, "C": 7}[name]
-        mixed &= MASK32
+        mixed = (mixed ^ snapshots) & MASK32
         hash_value = (hash_value * 1664525 + mixed + 1013904223) & MASK32
         outputs.append(hash_value)
     return outputs

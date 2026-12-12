@@ -1,5 +1,10 @@
 # mt_bench — 42 叶子多线程调度基准
 
+> **reg-q 覆盖版本（当前）**：每个叶子新增寄存器驱动的 `snap` 输出，flat top
+> 在 `pool.run` 之后读取并折进哈希，覆盖“父 Work 批后读子寄存器输出 q”的
+> WAR 路径。700 周期四档 SHA256 `d9efdb60…f0f1f`，w=8 加速比 7.83×；
+> 完整证据与 bugbot 处理见 [REPORT.md §10](REPORT.md#10-reg-q-覆盖版本与任务池加固6a96db1c)。
+
 用 pyCircuit 从零实现的两级基准设计：**top → 3 个 group → 42 个叶子**。
 每个叶子独立扫描并改写自己的私有表，单次 Work 落在 **5–18 µs**，
 叶子之间没有任何兄弟依赖，因此可以被 \`PYC_PARALLEL_DEPTH\` 委派成并行任务。
@@ -55,6 +60,7 @@ pyCircuit 当前的 emit 只把**模块的直接子实例**当作可委派任务
 |---|---|---|---|
 | `hier` | top → 3 group → 42 leaf（严格符合规格） | top 派发 3 个 group 任务，叶子的 Work 在 group 任务里串行内联 | 3（+3 xfer） |
 | `flat` | top → 42 leaf + 3 group（group 作为聚合器） | top 派发 42 个叶子任务 | 42（+42 xfer） |
+| `hier-nested` | 同 `hier`，`PYC_PARALLEL_DEPTH=2` | top 派发 3 个 group；每个 group Work 在 worker 上再嵌套派发 10/12/20 个叶子 | 3 + 42（+3 + 42 xfer） |
 
 `hier` 是规格要求的层次；`flat` 是把 42 个叶子提升到顶层后的同一份叶子负载，
 用来真正压满 8 个 worker。原因、死锁复现和全部测量见 [REPORT.md](REPORT.md)。
@@ -65,6 +71,7 @@ pyCircuit 当前的 emit 只把**模块的直接子实例**当作可委派任务
     export PYC_TOOLCHAIN_ROOT=<repo>/.pycircuit_out/toolchain/install
     python3 tools/build_mt_bench.py --variant flat --output /tmp/mt_bench/flat
     python3 tools/build_mt_bench.py --variant hier --output /tmp/mt_bench/hier
+    python3 tools/build_mt_bench.py --variant hier-nested --output /tmp/mt_bench/hier-nested
 
 产物（全部在 /tmp，不污染仓库）：
 
@@ -74,8 +81,8 @@ pyCircuit 当前的 emit 只把**模块的直接子实例**当作可委派任务
     /tmp/mt_bench/<variant>/build/mt_micro    逐叶子 Work 测量
     /tmp/mt_bench/<variant>/build.json        各阶段耗时、pyc_tasks 统计、源码 SHA256
 
-实测阶段耗时：flat 合计 50.5 s（link 1.9 s、emit 0.7 s、C++ 45.7 s），
-hier 合计 177.0 s（link 79.1 s、emit 48.3 s、C++ 47.0 s）——差异来自层次内联。
+reg-q 版本的实测构建耗时：flat 47.1 s、hier 46.2 s、hier-nested 47.0 s
+（6a96db1c 的 link/emit 已是秒级；旧 74a0078d 的 177 s hier 记录见 REPORT §2.2）。
 
 ## 运行
 
@@ -87,7 +94,7 @@ hier 合计 177.0 s（link 79.1 s、emit 48.3 s、C++ 47.0 s）——差异来�
 
 测量结果在 `/tmp/mt_bench/<variant>-results/results.json`。
 
-## 测量摘要（700 周期，3 次取中位）
+## 测量摘要（历史基线 74a0078d，700 周期，3 次取中位）
 
 | 视图 | 任务 | w=1 | w=2 | w=4 | w=8 | 并发度(w=8) |
 |---|---|---|---|---|---|---|
@@ -98,8 +105,9 @@ hier 合计 177.0 s（link 79.1 s、emit 48.3 s、C++ 47.0 s）——差异来�
 
 驱动把**每个周期**的 top `result`（u32）连续写入输出文件。`run_bench.py` 校验：
 
-* w=1/2/4/8 的输出文件 SHA256 完全相同；flat 的哈希为
-  `cb0e701d2fa18c9afda368a7cdc557e3bddf7b152043c5ccfe9623df62f0416b`；
+* w=1/2/4/8 的输出文件 SHA256 完全相同；reg-q 版本 flat 的哈希为
+  `d9efdb60e0bb04e5c2398ea20aecdb2a063052a0160af4d0a494d273a27f0f1f`
+  （旧 74a0078d 基线为 `cb0e701d…`）；
 * flat 的输出还与独立 Python 预言机（`tools/reference_model.py`）逐字节相同。
 
 700 周期大于最大表长 640，因此表会绕回并读到之前写过的表项，真正覆盖读-改-写语义。

@@ -36,8 +36,9 @@
       └── GroupC(seed ^ 65521)                   20 leaves，表长 345…202
             └── Leaf22 … Leaf41  table[202, u8]  单次 Work 5.25 µs
 
-每个 group 还持有自己的 `step` 计数器和一块 64 深度的 `ac.byte_mem` 暂存区
-（组级状态），top 持有 32 位滚动哈希状态。叶子之间没有任何数据依赖：每个叶子
+每个 group 还持有自己的 `step` 计数器（组级状态），top 持有 32 位滚动哈希状态。
+（6a96db1c 之后 group 不再有 `byte_mem`：当前基线的委派判定没有放行开关，写入但从不
+读取的 scratch 会把整个 group 子树挡在委派之外，见 §10.7。）叶子之间没有任何数据依赖：每个叶子
 只读写自己的表和自己累加器，兄弟实例的输入输出互不相干。
 
 ### 1.2 每个 step 的数据流
@@ -271,7 +272,13 @@ emit 的委派前沿由 `parallelLevel` 与 `PYC_PARALLEL_DEPTH` 决定：
 进程 **120 s 没有任何进展**，只能杀掉。结论：当前任务池不可重入，委派只能有一层。
 （这也是 `flat` 视图把 42 个叶子提到顶层的原因。）
 
-### 6.3 `byte_mem` 在 group 里会挡住父级的委派
+### 6.3 `byte_mem` 在 group 里会挡住父级的委派（历史，74a0078d）
+
+> 6a96db1c 已移除 `PYC_SPLIT_RELAX`/`PYC_SPLIT_EXCLUSIVE_MEM`，当前基线的
+> `getIndependentWorkSubtrees` 直接拒绝含 `byte_mem`/observe 子树的委派。hier
+> 的 group scratch 只写不读、对哈希没有影响，却会让 top 一个任务都派不出去，
+> 因此 reg-q 版本删掉了这块 scratch；hier 的 SHA256 不变（`4b81c098…`），
+> top 重新派发 3 个 group（见 §10.4/§10.7）。
 
 group 只要拥有自己的 `ac.byte_mem`，`hasWorkDependentRead` 就判该子树含
 work-dependent 读取，top 不再委派它；除非同时设置
@@ -362,3 +369,198 @@ w=8 0.1351 s（8.13×），输出 SHA256 与上表相同。该优化已移至后
 Work 批之后读取子模块寄存器输出”的结构上算错（WSE 40 节点实测失败），默认关闭即安全，
 但不随首个 PR 合入；上面的 8.13× 数字保留作记录。独立 Xfer 任务批
 （`pyc_xfer_tasks` + 第二次 `run`）保留，它是 7.97× 的组成部分。
+
+本文 §0–§9 是 74a0078d/6a96db1c 的基线记录。reg-q 覆盖版本、任务池 bugbot
+加固和最终数字见 §10。
+
+## 10. reg-q 覆盖版本与任务池加固（6a96db1c）
+
+> 本节是本 PR 的最终测量，替换 §0/§4 中 74a0078d 的旧数字。编译器基点
+> `6a96db1c`，GCC 14.2.1 构建，生成 C++ 由系统 GCC 11.5 以 `-O1` 编译。
+
+### 10.1 新语义：叶子寄存器输出、父 Work 批后读取
+
+每个叶子新增一个独立的 `snap: ac.u32` 寄存器，模块改为双输出：
+
+    @ac.module
+    def LeafNN(seed: ac.u32) -> tuple[ac.u32, ac.u32]:
+        ...
+        snap: ac.u32 = leaf_snap_init(NN)
+        @ac.rule
+        def step() -> ac.u32:
+            ...
+            snap = acc + 1
+            acc = acc * 1664525 + v32 + 1013904223
+            ...
+        return step, snap
+
+`+ 1` 只是为了让编译器保留一个真正的寄存器：若直接写 `snap = acc`，复制会被
+折叠成 `acc_q`，寄存器消失。生成物中因此出现 `pyc_instance_snap_q`，双输出的
+第二个端口 `result_1` 由该 q 驱动。flat top 在 `pool.run` 之后把 42 个
+`snap` 输出折进哈希：
+
+    mixed: ac.u32 = (ga * 3) ^ (gb * 5) ^ (gc * 7)
+    snapshot: ac.u32 = xor_tree(a00_snap ... c19_snap)
+    mixed = mixed ^ snapshot
+    digest = digest * 1664525 + mixed + 1013904223
+
+旧 Q 语义（与 `docs/development/agent-frontend-guide.md`“Outputs are the
+successful Work's old-Q snapshot”一致）：父 Work 在 Work 批中读到的
+`result_1` 是 snap 寄存器**提交前**的 q；Xfer 之后 q 才变成
+`acc_q + 1`。独立预言机 `tools/reference_model.py` 按
+“`work()` 返回 `(acc_next, snap_q)`，提交 `snap = acc_q + 1`”建模，
+700 周期逐字节一致。
+
+生成器 `tools/gen_design.py` 是唯一入口；`python3 tools/gen_design.py`
+幂等（src 树 SHA256 前后同为
+`2abc549962a9a6d6f8ced77bd8b089b85f8ff0e9fc20c4cf0d867cd5af308fae`）。
+
+### 10.2 生成代码证据
+
+叶子输出端口由寄存器 q 驱动：
+
+    $ grep -n 'result_1.element(pyc_pin) = this->pyc_instance_snap_q' \
+        /tmp/mtb_rq/cpp/sources/mt_bench/leaves.hpp
+    118:    ... this->result_1.element(pyc_pin) = this->pyc_instance_snap_q.element(pyc_pin);
+
+flat top 在池批之后读这些寄存器输出（`pool.run` 在 628 行，读取在 748 行）：
+
+    $ grep -n 'pyc_module_pool::instance().run(pyc_tasks)' top_flat.hpp
+    628:    if (pyc_module_pool::instance().workers() > 1) pyc_module_pool::instance().run(pyc_tasks);
+    $ grep -n 'pyc_instance_Leaf00->result_1' top_flat.hpp
+    748:    ... bit_xor(this->pyc_instance_Leaf00->result_1.element(...),
+                          this->pyc_instance_Leaf01->result_1.element(...)) ...
+
+**与任务书字面 grep 的差异（如实记录）**：本编译器对双输出调用会把实例名回退
+成 callee 名，flat 里是 `pyc_instance_Leaf00`（不再是 `pyc_instance_a00`），
+而且被委派的 leaf 是池任务，父 Work 读的是“由 q 驱动的输出端口”
+`->result_1`。因此
+
+    grep -n 'pyc_instance_a00->.*_q' /tmp/mtb_rq/cpp/sources/mt_bench/top_flat.hpp
+
+在本版本上 **无匹配（rc=1）**。字面形态 `pyc_instance_XX->..._q` 只在父模块
+内联子模块时出现，例如 hier 的 group Work 内联叶子（group 是任务、叶子不是）：
+
+    $ grep -n 'pyc_instance_Leaf00->pyc_instance_acc_q' groups_hier.hpp
+    64:    ... gfsim::mul(this->pyc_instance_Leaf00->pyc_instance_acc_q.element(...), ...) ...
+
+两者合起来覆盖了同一条路径：父 Work 批之后读子寄存器输出（flat 通过端口，
+hier 通过内联 q）。
+
+### 10.3 flat：正确性与性能（700 周期，3 次取中位）
+
+构建 `--variant flat`：47.1 s，`top_flat.hpp` 中
+`std::array<gfsim::WorkItem, 42> pyc_tasks` + 42 个 xfer 任务。
+
+| workers | 中位墙钟 | µs/cycle | 加速比 |
+|---|---|---|---|
+| 1 | 1.1426 s | 1632.25 | 1.00× |
+| 2 | 0.5982 s | 854.62 | 1.91× |
+| 4 | 0.2967 s | 423.80 | 3.85× |
+| 8 | 0.1459 s | 208.36 | **7.83×** |
+
+* w=1/2/4/8 输出 SHA256 全同：
+  `d9efdb60e0bb04e5c2398ea20aecdb2a063052a0160af4d0a494d273a27f0f1f`
+  （本版本新哈希；reg-q 改变了 flat 语义）。
+* 与独立 Python 预言机逐字节相同（`reference.matches = true`，
+  同一个 SHA256）。
+* w=8 加速比 **7.83× ≥ 7.0×**；任务池探针实测并发度 7.19–7.31，8 个槽位。
+* 单叶子 Work（microbench，3 次取中位）：中位 10.68 µs、最小 5.42 µs、
+  最大 18.39 µs。
+
+### 10.4 hier 与嵌套池（任务池 bugbot #1 验收）
+
+hier（`PYC_PARALLEL_DEPTH=1`）：top 派发 3 个 group 任务（+3 xfer）；
+构建 46.2 s；w=1、700 周期 0.9693 s；SHA256
+`4b81c098f8a56fd8e86f826de3b011b08c354fa29f0b7e02f1fc9d82db3878f4`
+与旧基线相同（`snap` 在 hier 里不被消费，scratch 只写不读）。
+
+`hier-nested`（同一个 hier 源码，`PYC_PARALLEL_DEPTH=2`）是真正的嵌套池：
+top 派发 3 个 group，每个 group Work 在 worker 线程上再 `run` 10/12/20 个
+叶子任务。构建 47.0 s，生成代码里
+`top_hier.hpp` 有 3 个任务、`groups_hier.hpp` 有 10/12/20 三个任务数组。
+
+| workers | 700 周期墙钟 | 说明 |
+|---|---|---|
+| 1 | 1.1569 s | 池只有 1 线程，嵌套批内联 |
+| 2 | 0.7371 s | 20 周期 **0.0209 s**（修复前 120 s 无进展） |
+| 4 | 0.4037 s | |
+| 8 | 0.4060 s | |
+
+四档输出 SHA256 全同：
+`4b81c098f8a56fd8e86f826de3b011b08c354fa29f0b7e02f1fc9d82db3878f4`。
+**嵌套死锁已修复**：`PYC_WORKERS=2`、`PYC_PARALLEL_DEPTH=2`、20 周期
+0.0209 s 跑完（旧实现 120 s 超时被杀）。
+
+### 10.5 Cursor Bugbot 5 条逐条处理
+
+| # | 严重度 | 结论 | 位置 |
+|---|---|---|---|
+| 1 | High | 已修：worker 批次期间置位自己的 `busy_`，嵌套 `run()` 走内联 | `CppWorkOutlining.h:313-321` |
+| 2 | Medium | 已修：tag 偏移到 `[1, 2^30]`，永不等于 `kEmpty`/`kDone` | `CppWorkOutlining.h:233-238` |
+| 3 | Medium | 已修：`probe::n` 改 `std::atomic<unsigned>` + relaxed `fetch_add` | `CppWorkOutlining.h:174-185`，`bench_driver.cpp:62/71` |
+| 4 | Medium | 已核实并修：CollectionOp 任务成本不再为 0 | `HardwareEmitCppDefinition.cpp:355-392` |
+| 5 | High | 已核实并修：`parallelLevel` BFS 纳入 CollectionOp | `HardwareEmitCommon.cpp:661-691` |
+
+1. **嵌套批次死锁**：核实 `busy_` 是 `thread_local` 且只在派发线程的
+   `run()` 置位；worker 上再 `run()` 会重置 `slots_`/`generation_`。修复用
+   worker 批次内的 `BusyScope` 置位/清理，嵌套批走内联分支。用
+   `hier-nested` 实测（§10.4）：0.0209 s 跑完，不再是 120 s 死锁。
+2. **generation tag 回绕**：核实 `tagOf` 原来取 31 位，`gen = 2^31` 时
+   tag=0=`kEmpty`。改为 `((gen & 0x3fffffff) + 1) << 32`：tag 取值
+   `[2^32, 2^62]`，既不为 0（`kEmpty`），也不等于 `2^63`（`kDone`）。
+3. **probe 竞争**：核实 `n++` 与 `ev[]` 无同步。`n` 改原子计数、`fetch_add`
+   用 relaxed；`ev[k]` 由唯一 k 写入，因此无数据竞争。这是诊断通道，允许
+   512 条以后丢事件，但不得 UB。driver 的清零/读取改为 `store`/`load`。
+4. **Collection 任务成本为 0**：核实——修复前 `taskCost` 只
+   `dyn_cast<ac::InstanceOp>(task)`，而 `getIndependentWorkSubtrees` 的返回
+   同时包含 `CollectionOp` 与 `InstanceOp`；collection 任务因此拿到
+   `callee=nullptr` 并返回 0，被 LPT 排到最后。修复：collection 用
+   `resolveCallee(CollectionOp)`、`bindInstance(CollectionOp, …)` 和
+   `resolveShape` 的元素数作为 per-lane 倍数。mt_bench 没有 collection，
+   排序与任务数不变。
+5. **parallelLevel 跳过 collection 分支**：核实——修复前 BFS 只
+   `dyn_cast<ac::InstanceOp>`，collection 的 callee 永不进入
+   `parallelLevels_`，返回 `~0u`，`level < depth` 永远为假。修复：BFS 同时
+   接受 `CollectionOp` 的 callee；一个 collection 在
+   `getIndependentWorkSubtrees` 里就是一个独立子树（“collections remain
+   whole tasks”），所以按一个 child 参与 branching 判定，子 level =
+   `level + (branching ? 1 : 0)`。mt_bench hier/flat 不含 collection，
+   任务数保持 hier 3、flat 42，默认生成代码不变。
+
+### 10.6 默认等价、lint、幂等
+
+* **默认等价**：从 `6a96db1c` 源码在 `/tmp/pyc-main` 构建 origin/main
+  编译器（GCC 14.2.1、LLVM 22.1.8，`PYC_BUILD_TESTING=OFF`），与当前编译器
+  分别用 `/tmp/emit_mt.sh <prefix> <out>` 在不设任何 `PYC_PARALLEL_*` 的情况下
+  emit：
+
+      diff -r /tmp/emit_main3/cpp /tmp/emit_cur3/cpp            -> 空
+      diff -r -x '*.d' /tmp/emit_main3 /tmp/emit_cur3          -> 空
+      cpp 树（相对路径 + sha256，排序后再 sha256）             -> 12d8eda3…（两边相同）
+
+  `.d` 文件只记录各自的编译器绝对路径，因此比较时排除；生成代码本体逐字节相同。
+  任务池支持头只在设置 `PYC_PARALLEL_DEPTH` 时才发射，所以 §10.5 的池改动
+  不可能进入默认产物。
+* **lint**：用 pre-commit 缓存里的 pinned 版本（ruff 0.11.8、black 24.10）对
+  7 个改动的 py 文件运行，`ruff check` 与 `black --check` 均通过。
+* **幂等**：连续两次 `python3 tools/gen_design.py`，`src/mt_bench` 树哈希
+  不变（见 §10.1）；生成物已提交，不手改。
+
+### 10.7 与旧记录的偏离（必须知道）
+
+* `PYC_SPLIT_RELAX` / `PYC_SPLIT_EXCLUSIVE_MEM` 在 6a96db1c 已不存在；
+  §6.3/§6.4 描述的是 74a0078d。当前基线对含 `byte_mem` 的子树一律不委派，
+  hier 的 group scratch 只写不读、对结果无影响，却会挡住 top 的全部委派，
+  因此本版本删掉了 group scratch；hier SHA256 不变，top 恢复 3 个任务。
+* 双输出让 flat 的实例名从 `a00` 变成 `Leaf00`（callee 名），这只是生成
+  代码命名，任务数/语义不变；报告里的 grep 已按实际名称给出。
+* `hier-nested` 是新增构建变体（`tools/build_mt_bench.py`），用于让嵌套池
+  路径可复现：
+
+      PYC_TOOLCHAIN_ROOT=<install> python3 tools/build_mt_bench.py \
+          --variant hier-nested --output /tmp/mtb_hier_nested
+
+* 本版本的 flat 数字（7.83×）与旧基线（7.97×/8.34×）不可直接比较：
+  叶子多了 snap 寄存器，单 Work 和 Xfer 都略增；四档 SHA/预言机/任务数
+  才是 reg-q 版本的验收口径。

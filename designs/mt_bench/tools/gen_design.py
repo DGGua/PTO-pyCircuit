@@ -20,6 +20,7 @@ from plan import (  # noqa: E402
     leaf_init,
     leaf_salt,
     leaf_seed,
+    leaf_snap_init,
 )
 
 SRC = ROOT / "src/mt_bench"
@@ -61,10 +62,11 @@ def leaves_source() -> list[str]:
         body += [
             f"# leaf {index}: {size}-entry private table",
             "@ac.module",
-            f"def Leaf{index:02d}(seed: ac.u32) -> ac.u32:",
+            f"def Leaf{index:02d}(seed: ac.u32) -> tuple[ac.u32, ac.u32]:",
             f"    tbl = ac.table[{size}, ac.u8](init={leaf_init(index)})",
             "    pos: ac.u32 = 0",
             f"    acc: ac.u32 = {leaf_seed(index)}",
+            f"    snap: ac.u32 = {leaf_snap_init(index)}",
             "",
             "    @ac.rule",
             "    def step() -> ac.u32:",
@@ -73,11 +75,12 @@ def leaves_source() -> list[str]:
             "        v = ((v << 3) | (v >> 5)) ^ (seed[0:8] + pos[0:8])",
             "        tbl[idx] = v",
             "        v32: ac.u32 = v",
+            "        snap = acc + 1",
             "        acc = acc * 1664525 + v32 + 1013904223",
             "        pos = pos + 1",
             "        return acc",
             "",
-            "    return step",
+            "    return step, snap",
             "",
             "",
         ]
@@ -94,14 +97,16 @@ def groups_hier_source(members: dict[str, list[int]]) -> list[str]:
     body += [")", "", ""]
     for name, group in members.items():
         body += [
-            f"# group {name}: {len(group)} leaves, group-owned scratch memory",
+            f"# group {name}: {len(group)} leaves and a group-owned counter",
             "@ac.module",
             f"def Group{name}(seed: ac.u32) -> ac.u32:",
-            "    scratch = ac.byte_mem[ac.u32](depth=64)",
             "    step: ac.u32 = 0",
         ]
         for slot, index in enumerate(group):
-            body += [f"    l{slot:02d} = Leaf{index:02d}(seed ^ {leaf_salt(index)})"]
+            body += [
+                f"    l{slot:02d}, ls{slot:02d} = "
+                f"Leaf{index:02d}(seed ^ {leaf_salt(index)})"
+            ]
         body += [
             "",
             "    @ac.rule",
@@ -113,8 +118,6 @@ def groups_hier_source(members: dict[str, list[int]]) -> list[str]:
             + xor_tree([f"l{slot:02d}" for slot in range(len(group))]),
             "        # fmt: on",
             "        step = step + 1",
-            "        slot: ac.u6 = (step % 64)[0:6]",
-            "        scratch.write(slot, total)",
             "        return total",
             "",
             "    return consume",
@@ -194,26 +197,39 @@ def top_flat_source(members: dict[str, list[int]]) -> list[str]:
         "",
         "# Flat delegation view: the 42 leaves are top-level instances because the",
         "# compiler only delegates a module's direct children. The 3 group modules",
-        "# aggregate their outputs and own the group counters.",
+        "# aggregate their outputs and own the group counters. The consume Rule also",
+        "# folds every register-backed snapshot output, so the parent Work reads child",
+        "# register q values after the pool batch.",
         "@ac.module",
         "def MTBenchTop(seed: ac.u32) -> ac.u32:",
     ]
     for name, group in members.items():
         for slot, index in enumerate(group):
             body += [
-                f"    {name.lower()}{slot:02d} = "
+                f"    {name.lower()}{slot:02d}, {name.lower()}{slot:02d}_snap = "
                 f"Leaf{index:02d}(seed ^ {leaf_salt(index)})"
             ]
     for name, group in members.items():
         body += [f"    g{name.lower()} = Group{name}(", "        seed,"]
         body += [f"        {name.lower()}{slot:02d}," for slot in range(len(group))]
         body += ["    )"]
+    snapshots = [
+        f"{name.lower()}{slot:02d}_snap"
+        for name, group in members.items()
+        for slot in range(len(group))
+    ]
     body += [
         "    digest: ac.u32 = 0",
         "",
         "    @ac.rule",
         "    def consume() -> ac.u32:",
         "        mixed: ac.u32 = (ga * 3) ^ (gb * 5) ^ (gc * 7)",
+        # One hardware xor tree; the formatter must not wrap the single
+        # expression that the compiler captures as the aggregation.
+        "        # fmt: off",
+        "        snapshot: ac.u32 = " + xor_tree(snapshots),
+        "        # fmt: on",
+        "        mixed = mixed ^ snapshot",
         "        digest = digest * 1664525 + mixed + 1013904223",
         "        return digest",
         "",
