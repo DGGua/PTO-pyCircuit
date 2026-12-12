@@ -653,12 +653,9 @@ HardwareEmitContext::HardwareEmitContext(ModuleOp package,
                                          bool physical)
     : package(package), analysis(analysis), physical_(physical) {}
 unsigned HardwareEmitContext::parallelDepth() {
-  if (const char *value = ::getenv("PYC_PARALLEL_DEPTH")) {
-    const long parsed = std::strtol(value, nullptr, 10);
-    if (parsed > 0)
-      return static_cast<unsigned>(parsed);
-  }
-  return 0;
+  const char *value = ::getenv("PYC_PARALLEL_DEPTH");
+  const long depth = value ? std::strtol(value, nullptr, 10) : 0;
+  return depth > 0 ? static_cast<unsigned>(depth) : 0;
 }
 
 unsigned HardwareEmitContext::parallelLevel(mlir::Operation *definition) const {

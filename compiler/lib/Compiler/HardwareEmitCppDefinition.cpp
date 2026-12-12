@@ -204,32 +204,27 @@ public:
       const bool pipelined = pipelineXfer != nullptr;
       const std::size_t tableSize =
           pipelined ? 2 * ordered.size() : ordered.size();
-      statement();
-      out << "    std::array<gfsim::WorkItem, " << tableSize
-          << "> pyc_tasks{{\n";
+      auto entry = [](const std::string &member, llvm::StringRef call) {
+        return "      {" + member + ".get(), +[](void *instance) { "
+               "static_cast<typename decltype(" +
+               member + ")::element_type *>(instance)->" + call.str() +
+               "(); }},\n";
+      };
+      std::string workEntries, xferEntries;
       for (Operation *task : ordered) {
         auto child = id(
             task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
         if (failed(child))
           return failure();
         auto member = "pyc_instance_" + *child;
-        out << "      {" << member << ".get(), +[](void *instance) { "
-            << "static_cast<typename decltype(" << member
-            << ")::element_type *>(instance)->Work(); }},\n";
+        workEntries += entry(member, "Work");
+        if (pipelined)
+          xferEntries += entry(member, "pyc_xfer_commit");
       }
-      if (pipelined)
-        for (Operation *task : ordered) {
-          auto child = id(
-              task->getAttrOfType<StringAttr>("instance_name").getValue(), task);
-          if (failed(child))
-            return failure();
-          auto member = "pyc_instance_" + *child;
-          out << "      {" << member << ".get(), +[](void *instance) { "
-              << "static_cast<typename decltype(" << member
-              << ")::element_type *>(instance)->pyc_xfer_commit(); }},\n";
-        }
       const bool modulePool = splitDepth > 0;
-      out << "    }};\n";
+      statement();
+      out << "    std::array<gfsim::WorkItem, " << tableSize
+          << "> pyc_tasks{{\n" << workEntries << xferEntries << "    }};\n";
       if (pipelined) {
         out << "    static constexpr unsigned pyc_task_dep[" << tableSize
             << "]{\n";
@@ -237,10 +232,18 @@ public:
           out << "      0xffffffffu,\n";
         for (std::size_t i = 0; i < ordered.size(); ++i)
           out << "      " << i << "u,\n";
-        out << "    };\n"
-               "    if (pyc_module_pool::instance().workers() > 1) "
-               "pyc_module_pool::instance().run(pyc_tasks, pyc_task_dep);\n"
-               "    else if (pyc_work_executor_) {\n"
+        out << "    };\n";
+      }
+      if (pipelined || modulePool)
+        out << "    if (pyc_module_pool::instance().workers() > 1) "
+            << (pipelined ? "pyc_module_pool::instance().run(pyc_tasks, "
+                            "pyc_task_dep);\n"
+                          : "pyc_module_pool::instance().run(pyc_tasks);\n")
+            << "    else ";
+      else
+        out << "    ";
+      if (pipelined)
+        out << "if (pyc_work_executor_) {\n"
                "      pyc_work_executor_->run(std::span<const gfsim::WorkItem>("
                "pyc_tasks.data(), "
             << ordered.size()
@@ -251,16 +254,8 @@ public:
             << "));\n"
                "    } else for (auto task : pyc_tasks) "
                "task.work(task.instance);\n";
-      } else if (modulePool)
-        out << "    if (pyc_module_pool::instance().workers() > 1) "
-               "pyc_module_pool::instance().run(pyc_tasks);\n"
-               "    else if (pyc_work_executor_) "
-               "pyc_work_executor_->run(pyc_tasks);\n"
-               "    else for (auto task : pyc_tasks) "
-               "task.work(task.instance);\n";
       else
-        out << "    if (pyc_work_executor_) "
-               "pyc_work_executor_->run(pyc_tasks);\n"
+        out << "if (pyc_work_executor_) pyc_work_executor_->run(pyc_tasks);\n"
                "    else for (auto task : pyc_tasks) "
                "task.work(task.instance);\n";
       statement();
@@ -325,14 +320,6 @@ private:
         return llvm::is_contained(delegated, current->occurrence);
     return false;
   }
-  static uint64_t saturatingAdd(uint64_t a, uint64_t b) {
-    constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
-    return a > limit - b ? limit : a + b;
-  }
-  static uint64_t saturatingMul(uint64_t a, uint64_t b) {
-    constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
-    return a != 0 && b > limit / a ? limit : a * b;
-  }
   // Table axes are lane planes: an operation over a table emits one step per
   // element, so unresolved (symbolic) axes contribute a single step.
   uint64_t tableLanes(Type type, const ac::HardwareBindings &bindings,
@@ -349,12 +336,12 @@ private:
           value = *evaluated;
         }
         if (auto integer = dyn_cast<IntegerAttr>(value))
-          lanes = saturatingMul(lanes, integer.getInt());
+          lanes *= integer.getInt();
         else if (auto integer = dyn_cast<ac::MathIntAttr>(value)) {
           llvm::APInt parsed;
           if (!integer.getCanonicalValue().getAsInteger(10, parsed) &&
               !parsed.isNegative() && parsed.getActiveBits() <= 63)
-            lanes = saturatingMul(lanes, parsed.getZExtValue());
+            lanes *= parsed.getZExtValue();
         }
       }
     return lanes;
@@ -376,7 +363,7 @@ private:
     for (Block &block : region)
       for (Operation &op : block) {
         const uint64_t lanes = operationLanes(op, bindings);
-        cost = saturatingAdd(cost, saturatingMul(multiplicity, lanes));
+        cost += multiplicity * lanes;
         if (isa<ac::InstanceOp, ac::CollectionOp>(op)) {
           uint64_t children = 1;
           if (auto collection = dyn_cast<ac::CollectionOp>(op)) {
@@ -385,7 +372,7 @@ private:
             if (failed(extents))
               continue;
             for (uint64_t extent : *extents)
-              children = saturatingMul(children, extent);
+              children *= extent;
           }
           auto child =
               isa<ac::InstanceOp>(op)
@@ -401,17 +388,14 @@ private:
           if (callee && callee->getNumRegions() != 0 &&
               !llvm::is_contained(active, callee)) {
             active.push_back(callee);
-            cost = saturatingAdd(
-                cost, subtreeCost(callee->getRegion(0), *child,
-                                  saturatingMul(multiplicity, children), active));
+            cost += subtreeCost(callee->getRegion(0), *child,
+                                multiplicity * children, active);
             active.pop_back();
           }
           continue;
         }
         for (Region &nested : op.getRegions())
-          cost = saturatingAdd(
-              cost, subtreeCost(nested, bindings, saturatingMul(multiplicity, lanes),
-                                active));
+          cost += subtreeCost(nested, bindings, multiplicity * lanes, active);
       }
     return cost;
   }
@@ -2493,9 +2477,7 @@ LogicalResult emitHardwareCppDefinition(HardwareEmitContext &ctx,
     std::string guard;
     if (!observes && !causal) {
       CppWorkOutlining knownOutline;
-      auto known = WorkEmitter::emitOutlined(ctx, definition, knownOutline, true,
-                                             pipelineBatch ? &xferDelegated
-                                                           : nullptr);
+      auto known = WorkEmitter::emitOutlined(ctx, definition, knownOutline, true);
       if (succeeded(known)) {
         guard = *known;
         if (guard.empty())
