@@ -353,21 +353,41 @@ private:
     return cost;
   }
   // A cost is definition-local, so one family of instances walks its body once.
+  // A Collection task keeps its elements together, so its body repeats once per
+  // lane; missing that would rank the whole family as zero-cost work.
   uint64_t taskCost(Operation *task, Scope &root) {
     auto instance = dyn_cast<ac::InstanceOp>(task);
-    auto *callee = instance ? ctx.analysis.resolveCallee(instance) : nullptr;
+    auto collection = dyn_cast<ac::CollectionOp>(task);
+    if (!instance && !collection)
+      return 0;
+    auto *callee = instance ? ctx.analysis.resolveCallee(instance)
+                            : ctx.analysis.resolveCallee(collection);
     if (!callee || callee->getNumRegions() == 0)
       return 0;
-    auto cached = costs.find(callee);
-    if (cached != costs.end())
-      return cached->second;
+    if (instance) {
+      auto cached = costs.find(callee);
+      if (cached != costs.end())
+        return cached->second;
+    }
+    uint64_t children = 1;
+    if (collection) {
+      auto extents = ctx.analysis.resolveShape(collection.getShape(),
+                                               root.bindings, task);
+      if (failed(extents))
+        return 0;
+      for (uint64_t extent : *extents)
+        children *= extent;
+    }
     uint64_t cost = 0;
-    auto bindings = ctx.analysis.bindInstance(instance, root.bindings);
+    auto bindings =
+        instance ? ctx.analysis.bindInstance(instance, root.bindings)
+                 : ctx.analysis.bindInstance(collection, root.bindings);
     if (succeeded(bindings)) {
       SmallVector<Operation *, 8> active{callee};
-      cost = subtreeCost(callee->getRegion(0), *bindings, 1, active);
+      cost = subtreeCost(callee->getRegion(0), *bindings, children, active);
     }
-    costs[callee] = cost;
+    if (instance)
+      costs[callee] = cost;
     return cost;
   }
   FailureOr<std::string> id(StringRef raw, Operation *site) {
