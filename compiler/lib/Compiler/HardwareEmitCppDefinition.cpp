@@ -353,22 +353,43 @@ private:
     return cost;
   }
   // A cost is definition-local, so one family of instances walks its body once.
+  // A collection repeats that body once per concrete element.
   uint64_t taskCost(Operation *task, Scope &root) {
-    auto instance = dyn_cast<ac::InstanceOp>(task);
-    auto *callee = instance ? ctx.analysis.resolveCallee(instance) : nullptr;
+    Operation *callee = nullptr;
+    if (auto instance = dyn_cast<ac::InstanceOp>(task))
+      callee = ctx.analysis.resolveCallee(instance);
+    else if (auto collection = dyn_cast<ac::CollectionOp>(task))
+      callee = ctx.analysis.resolveCallee(collection);
     if (!callee || callee->getNumRegions() == 0)
       return 0;
+    uint64_t scale = 1;
+    if (auto collection = dyn_cast<ac::CollectionOp>(task)) {
+      // Unbound shapes stay at one element. Resolving them would diagnose a
+      // parameter the template emitter has not bound yet.
+      if (ctx.analysis.isStaticEvaluable(collection.getShape(), root.bindings)) {
+        auto extents = ctx.analysis.resolveShape(collection.getShape(),
+                                                 root.bindings, task);
+        if (failed(extents))
+          return 0;
+        for (uint64_t extent : *extents)
+          scale *= extent;
+      }
+    }
     auto cached = costs.find(callee);
     if (cached != costs.end())
-      return cached->second;
+      return cached->second * scale;
     uint64_t cost = 0;
-    auto bindings = ctx.analysis.bindInstance(instance, root.bindings);
+    auto bindings =
+        isa<ac::InstanceOp>(task)
+            ? ctx.analysis.bindInstance(cast<ac::InstanceOp>(task), root.bindings)
+            : ctx.analysis.bindInstance(cast<ac::CollectionOp>(task),
+                                        root.bindings);
     if (succeeded(bindings)) {
       SmallVector<Operation *, 8> active{callee};
       cost = subtreeCost(callee->getRegion(0), *bindings, 1, active);
     }
     costs[callee] = cost;
-    return cost;
+    return cost * scale;
   }
   FailureOr<std::string> id(StringRef raw, Operation *site) {
     return legalizeIdentifier(raw, [&] { return site->emitOpError(); });

@@ -174,12 +174,12 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
 namespace probe {
 struct Ev { unsigned i; int slot; double t0, t1; };
 inline Ev ev[512];
-inline unsigned n = 0;
+inline std::atomic<unsigned> n{0};
 inline double now() {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline void record(unsigned i, int slot, double t0, double t1) {
-  const unsigned k = n++;
+  const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
   if (k < 512) ev[k] = {i, slot, t0, t1};
 }
 } // namespace probe
@@ -228,8 +228,10 @@ private:
   static constexpr std::uint64_t kEmpty = 0;
   static constexpr std::uint64_t kDone = 0x80000000ull << 32;
   static constexpr std::uint64_t kIndexMask = 0xffffffffull;
+  // Bit 63 is kDone. The low bit keeps a multiple of 2^31, and an unsigned
+  // long wrap back to zero, from aliasing the empty mailbox.
   static constexpr std::uint64_t tagOf(unsigned long gen) {
-    return (static_cast<std::uint64_t>(gen) & 0x7fffffffull) << 32;
+    return ((static_cast<std::uint64_t>(gen) & 0x7fffffffull) << 32) | 1ull;
   }
   struct alignas(64) Slot {
     std::atomic<std::uint64_t> claim{kEmpty};
@@ -297,6 +299,9 @@ private:
 )cpp";
     text += R"cpp(
   void worker(std::size_t me) {
+    // busy_ is thread-local and the dispatcher flag is invisible here. This
+    // thread stays inside the pool, so a nested batch runs inline.
+    busy_ = true;
     unsigned long seen = 0;
     Mailbox &box = slots_[me];
     for (;;) {

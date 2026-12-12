@@ -673,11 +673,16 @@ unsigned HardwareEmitContext::parallelLevel(mlir::Operation *definition) const {
           while (!queue.empty()) {
             auto [module, level] = queue.pop_back_val();
             llvm::SmallVector<mlir::Operation *, 8> children;
-            for (mlir::Operation &op : module->getRegion(0).front().getOperations())
+            for (mlir::Operation &op :
+                 module->getRegion(0).front().getOperations()) {
+              mlir::Operation *callee = nullptr;
               if (auto instance = mlir::dyn_cast<ac::InstanceOp>(op))
-                if (auto *callee = analysis.resolveCallee(instance))
-                  if (llvm::isa<ac::ModuleOp>(callee))
-                    children.push_back(callee);
+                callee = analysis.resolveCallee(instance);
+              else if (auto collection = mlir::dyn_cast<ac::CollectionOp>(op))
+                callee = analysis.resolveCallee(collection);
+              if (callee && llvm::isa<ac::ModuleOp>(callee))
+                children.push_back(callee);
+            }
             const bool branching = children.size() > 1;
             for (mlir::Operation *child : children) {
               const unsigned childLevel = level + (branching ? 1u : 0u);
