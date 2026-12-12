@@ -6,6 +6,7 @@ value that bench_driver samples after the clock-high Step.
 
     python3 tools/reference_model.py --cycles 128 --out /tmp/ref.bin
 """
+
 from __future__ import annotations
 
 import argparse
@@ -16,7 +17,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from plan import LEAF_SIZES, group_members, leaf_init, leaf_salt, leaf_seed  # noqa: E402
+from plan import (  # noqa: E402
+    LEAF_SIZES,
+    group_members,
+    leaf_init,
+    leaf_salt,
+    leaf_seed,
+)
 
 MASK32 = 0xFFFFFFFF
 
@@ -82,7 +89,7 @@ def main():
     args = parser.parse_args()
     values = run(args.cycles, args.commits)
     if args.out:
-        args.out.write_bytes(struct.pack("<%dI" % len(values), *values))
+        args.out.write_bytes(struct.pack(f"<{len(values)}I", *values))
         print("wrote", args.out, "sha256 follows")
     print("first", values[:4], "last", values[-1])
     return 0
