@@ -174,12 +174,14 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
 namespace probe {
 struct Ev { unsigned i; int slot; double t0, t1; };
 inline Ev ev[512];
-inline unsigned n = 0;
+// Diagnostic only: events may be dropped past the 512-entry ring, but the
+// counter itself must stay race-free when several workers record at once.
+inline std::atomic<unsigned> n{0};
 inline double now() {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline void record(unsigned i, int slot, double t0, double t1) {
-  const unsigned k = n++;
+  const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
   if (k < 512) ev[k] = {i, slot, t0, t1};
 }
 } // namespace probe
@@ -228,8 +230,11 @@ private:
   static constexpr std::uint64_t kEmpty = 0;
   static constexpr std::uint64_t kDone = 0x80000000ull << 32;
   static constexpr std::uint64_t kIndexMask = 0xffffffffull;
+  // Slots reserve kEmpty (0) and kDone (bit 63). Tags take bits 32..62 and
+  // are offset by one, so a wrapped generation is never mistaken for an empty
+  // slot or for the batch-end marker.
   static constexpr std::uint64_t tagOf(unsigned long gen) {
-    return (static_cast<std::uint64_t>(gen) & 0x7fffffffull) << 32;
+    return ((static_cast<std::uint64_t>(gen) & 0x3fffffffull) + 1) << 32;
   }
   struct alignas(64) Slot {
     std::atomic<std::uint64_t> claim{kEmpty};
@@ -308,6 +313,12 @@ private:
       seen = generation_.load(std::memory_order_acquire);
       const std::uint64_t tag = tagOf(seen);
       const gfsim::WorkItem *batch = batch_.load(std::memory_order_relaxed);
+      // A nested batch started by Work on this worker must run inline instead
+      // of resetting the shared mailbox while the outer batch is still live.
+      struct BusyScope {
+        BusyScope() { busy_ = true; }
+        ~BusyScope() { busy_ = false; }
+      } busyScope;
       std::size_t done = 0;
       bool stop = false;
       while (!stop) {

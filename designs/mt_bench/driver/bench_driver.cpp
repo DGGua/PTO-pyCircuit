@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     for (unsigned s = 0; s < (probeSteps ? probeSteps : 1); ++s) {
       for (unsigned phase = 0; phase < 2; ++phase) {
         in.seed = known<32>(0x9e3779b9u * (s + 1) + phase);
-        probe::n = 0;
+        probe::n.store(0, std::memory_order_relaxed);
         in.pyc_7079635f636c6b = bit(phase == 1);
         dut.drive(in);
         const double base = probe::now();
@@ -68,9 +68,10 @@ int main(int argc, char **argv) {
         const auto finished = std::chrono::steady_clock::now();
         const double stepUs =
             std::chrono::duration<double, std::micro>(finished - started).count();
+        const unsigned recorded = probe::n.load(std::memory_order_acquire);
         probe << "STEP," << s << "," << phase << "," << stepUs << ","
-              << probe::n << "\n";
-        for (unsigned k = 0; k < probe::n && k < 512; ++k) {
+              << recorded << "\n";
+        for (unsigned k = 0; k < recorded && k < 512; ++k) {
           const auto &e = probe::ev[k];
           probe << "EV," << s << "," << phase << "," << e.i << "," << e.slot
                 << "," << (e.t0 - base) << "," << (e.t1 - base) << ","
