@@ -21,3 +21,8 @@ checkout revision; dirty candidate bytes are separately bound in gate evidence.
 The report records executed Ninja commands, source and model invalidation,
 artifact sizes, wall times including startup, and literal simulation oracles.
 It does not measure RSS or promise a performance threshold or parallel simulation.
+
+`dhrystone-rv32i/` runs a Dhrystone 2.1 reconstruction on `designs/rv32i_core`
+through generated GFSIM C++, checks it against a host-native golden result, and
+holds the simulation-speed experiments (redundant-Work elimination and a
+two-thread driver) in `dhrystone-rv32i/opt/`.
