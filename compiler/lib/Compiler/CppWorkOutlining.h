@@ -158,7 +158,6 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
     std::string text = R"cpp(
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
@@ -170,21 +169,6 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
 // one, and the workers spin on their own mailbox instead of blocking. Threads
 // live for the whole run; PYC_WORKERS sets how many there are. A thread already
 // inside a batch runs a nested batch inline.
-
-namespace probe {
-struct Ev { unsigned i; int slot; double t0, t1; };
-inline Ev ev[512];
-// Diagnostic only: events may be dropped past the 512-entry ring, but the
-// counter itself must stay race-free when several workers record at once.
-inline std::atomic<unsigned> n{0};
-inline double now() {
-  return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-inline void record(unsigned i, int slot, double t0, double t1) {
-  const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
-  if (k < 512) ev[k] = {i, slot, t0, t1};
-}
-} // namespace probe
 
 class pyc_module_pool {
 public:
@@ -327,11 +311,7 @@ private:
           const std::uint64_t c = box.s[k].claim.load(std::memory_order_acquire);
           if (c == tag) {
             const std::size_t i = box.s[k].index.load(std::memory_order_relaxed);
-            const double t0 = probe::now();
             batch[i].work(batch[i].instance);
-)cpp";
-    text += R"cpp(            const double t1 = probe::now();
-            probe::record(static_cast<unsigned>(i), static_cast<int>(me), t0, t1);
             box.finished.store(++done, std::memory_order_release);
           // Free the slot only once the work is done, so a worker
           // busy with a long task is never seen as having room.
