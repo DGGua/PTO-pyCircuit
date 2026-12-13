@@ -14,7 +14,6 @@
 | w=1 墙钟（700 周期） | 1.1159 s | 0.9428 s |
 | w=8 墙钟 | 0.1338 s | 0.7271 s |
 | **加速比 w=8** | **8.34×** | **1.30×** |
-| 实测并发度（w=8） | 7.40 – 7.68 | 1.27 – 1.31 |
 | 正确性 | w=1..8 输出 SHA256 全同 + 与独立 Python 预言机逐字节相同 | w=1..8 输出 SHA256 全同 |
 | 构建总耗时 | 50.5 s | 177.0 s |
 
@@ -155,48 +154,25 @@ hier 视图（3 个任务）：
 | 4 | 0.7119 | 1016.99 | 1.32× |
 | 8 | 0.7271 | 1038.65 | **1.30×** |
 
-### 4.2 单步分解（任务池内置探针，w=8）
+> 原 §4.2“单步分解”用任务池内置探针（`probe::ev`）给出 Work/Xfer 的 span、忙时与
+> 并发度（flat 7.40–7.68、hier 1.27–1.31）。探针与 `PYC_BENCH_PROBE` 开关已从本 PR
+> 移除，这些数字不可复现，已删除，不作为验收依据。
 
-探针（`pyc_module_pool` 自带的 `probe::ev`）记录每个任务的 (batch 下标, worker
-槽位, t0, t1)。一个 Step 内先是一个 Work 批、再是一个 Xfer 批：
-
-flat 视图的探针数据：
-
-| step/phase | 池内 Work 跨度 | Work 忙时合计 | 并发度 | 理想跨度(忙时/8) | 效率 | Xfer 跨度 | 槽位 |
-|---|---|---|---|---|---|---|---|
-| 0/0 | 72.4 µs | 552.8 µs | 7.64 | 69.1 µs | 95% | 18.5 µs | 8 |
-| 0/1 | 72.6 | 540.1 | 7.43 | 67.5 | 93% | 18.1 | 8 |
-| 1/0 | 70.4 | 521.6 | 7.40 | 65.2 | 93% | 18.4 | 8 |
-| 1/1 | 70.7 | 543.3 | 7.68 | 67.9 | 96% | 18.8 | 8 |
-
-一步墙钟 ≈ 93–96 µs（Work 批 70–73 µs + Xfer 批 18–19 µs + 约 4.5 µs 的 top 串行尾巴）。
-
-### 4.2.1 一个周期里有两次 Work
+### 4.2 一个周期里有两次 Work
 
 host 协议是一个周期 = 时钟低 Step + 时钟高 Step，两次 Step 都会执行 Work。低电平那次
 的 Work 只计算不提交（叶子读到的是同一个 q），高电平那次才真正 Xfer 提交；因此
 `µs/周期` = 2 ×（Work 批 + Xfer 批）+ 两次 top 尾巴，而叶子状态每周期只前进一格。
-这也是为什么 w=1 的 1594 µs 约等于 2×(523 µs Work + 131 µs Xfer)。
-
-hier 视图的探针数据：
-
-| step/phase | Work 跨度 | Work 忙时 | 并发度 | 槽位 | Xfer 跨度 |
-|---|---|---|---|---|---|
-| 0/0 | 419.8 µs | 533.2 µs | 1.27 | 2 | 82.3 µs |
-| 0/1 | 429.4 | 546.6 | 1.27 | 2 | 82.3 |
-| 1/0 | 418.6 | 532.3 | 1.27 | 2 | 82.8 |
-| 1/1 | 428.5 | 546.9 | 1.28 | 2 | 82.7 |
 
 ### 4.3 空泡与 Amdahl
 
 * flat 的 42 个任务在 8 个槽位上是 **6 波**（42/8 = 5.25），最后一波只有 2 个任务，
   尾部空泡约 `(8-2)/8 × 最大任务 ≈ 13 µs`；LPT 排序（编译器按 `taskCost` 降序）
-  让这一空泡没有继续放大，实测 Work 批效率 93–96%。
-* Xfer（提交 42 个叶子的表状态，O(ΣN)）占每周期约 `2×18.5 / 191 = 19%`，且它同样
-  并行（并发度 6.96–7.35），否则 w=8 的加速比还会更低。
-* top 串行尾巴 ≈ 4.5 µs/step（写引脚 + 三个组异或 + 哈希链），占 191 µs 的 2.4%。
-* hier 只有 3 个任务，理论并发上限就是 3；而且三个组的串行时长是
-  A≈202 µs、B≈161 µs、C≈148 µs，最长任务决定批次墙钟 ⇒ 实测并发度只有 1.27，
+  让这一空泡没有继续放大。
+* Xfer（提交 42 个叶子的表状态，O(ΣN)）同样走任务池并行提交；如果它是串行的，
+  w=8 的加速比还会更低。
+* top 串行尾巴（写引脚 + 三个组异或 + 哈希链）是每个 Step 的固定成本。
+* hier 只有 3 个任务，理论并发上限就是 3，最长任务决定批次墙钟；
   w=2 之后再加线程完全没有收益（1.33× → 1.30×）。
 
 ## 5. 42 个叶子的单次 Work 实测
@@ -253,7 +229,7 @@ emit 的委派前沿由 `parallelLevel` 与 `PYC_PARALLEL_DEPTH` 决定：
   个叶子全部内联）、70 个 `pyc_work_part`，**没有任何 `pyc_tasks`**。
 
 因此 hier 的并行度上限就是 3，与叶子数量无关；42 份 5–18 µs 的负载在 3 个任务里
-各自串行执行（A≈202 µs、B≈161 µs、C≈148 µs），实测并发度只有 1.27。
+各自串行执行。
 
 补充观测：当 top 因故无法委派 group（例如 group 拥有自己的 `byte_mem` 且未开
 `PYC_SPLIT_EXCLUSIVE_MEM`）时，emit 会把 group 的定义体整段内联进 top 的 Work。
@@ -312,16 +288,16 @@ subtree`）。必须 `PYC_SPLIT_RELAX=1` 才会放行。没有这个开关时，
 ## 7. 这套基准暴露了什么
 
 1. **多线程调度本身是对的**：flat 视图 42 个独立任务、w=1→8 得到 8.34×，
-   实测并发度 7.40–7.68，输出与 w=1 及独立 Python 预言机逐字节一致。任务池、
-   LPT 排序、槽位复用都没有正确性问题。
+   输出与 w=1 及独立 Python 预言机逐字节一致。任务池、LPT 排序、槽位复用都没有
+   正确性问题。
 2. **并行度上限由“委派前沿”而不是负载决定**：同样的 42 份 5–18 µs 负载，
    放在 top 的下一层是 8.34×，放在 group 的下一层就只剩 1.30×。emit 只委派
    模块的**直接子实例**；更深一层的子实例会被内联进父模块 Work，不产生任务。
 3. **嵌套委派当前不可用**（§6.2 的死锁），所以层次化设计无法靠“group 再派发叶子”
    来恢复并行度。这是本基准最重要的 blocker。
-4. **空泡有两个固定来源**：42 % 8 = 2 的最后一波（约 13 µs，占 Work 批 18% 的尾部）
-   和每个 step 的 Xfer 状态提交（18.5 µs/step，占 19%）。前者可以靠任务数取 8 的
-   倍数或更细粒度切分消除，后者是 4 态状态提交的固有成本。
+4. **空泡有两个固定来源**：42 % 8 = 2 的最后一波（约 13 µs）和每个 step 的
+   Xfer 状态提交。前者可以靠任务数取 8 的倍数或更细粒度切分消除，后者是 4 态状态
+   提交的固有成本。
 5. **编译时间与内联规模强相关**：hier 的生成代码 3.5 MB、link 79 s；flat 1.7 MB、
    link 1.9 s。把大设计拆成“顶层可派发任务”同时也能显著缩短编译。
 6. **负载旋钮可预测**：`ac.table[N]` 的 32.7 ns/表项非常稳定（同一天多次测量
@@ -332,8 +308,8 @@ subtree`）。必须 `PYC_SPLIT_RELAX=1` 才会放行。没有这个开关时，
 
     /tmp/mt_bench/flat/                  flat 视图：final.ac、cpp/、build/mt_runner、build/mt_micro、build.json
     /tmp/mt_bench/hier/                  hier 视图：同上
-    /tmp/mt_bench/flat-results/          results.json、out-w*-r*.bin、probe-w8.csv、reference.bin
-    /tmp/mt_bench/hier-results/          results.json、out-w*-r*.bin、probe-w8.csv
+    /tmp/mt_bench/flat-results/          results.json、out-w*-r*.bin、reference.bin
+    /tmp/mt_bench/hier-results/          results.json、out-w*-r*.bin
 
     # 复现
     cd designs/mt_bench
@@ -360,8 +336,8 @@ subtree`）。必须 `PYC_SPLIT_RELAX=1` 才会放行。没有这个开关时，
 | 8 | 0.1395 s | 199.24 | **7.97×** |
 
 正确性：w=1/2/4/8 输出 SHA256 全同（`cb0e701d2fa18c9afda368a7cdc557e3bddf7b152043c5ccfe9623df62f0416b`），
-且与独立 Python 预言机逐字节相同（`reference.matches = true`）。w=8 实测并发度
-6.79–7.29，单叶子 Work 中位 10.27 µs。机器有并发负载时同口径直接重复测量落在
+且与独立 Python 预言机逐字节相同（`reference.matches = true`）。单叶子 Work
+中位 10.27 µs。机器有并发负载时同口径直接重复测量落在
 7.3–8.1×（一次 w=8 采样 0.2206 s 为离群值），以上表 reps=2 中位数为准。
 
 `PYC_XFER_PIPELINE=1` 合并批（84 项单表）同样构建通过：w=1 1.0984 s、
@@ -464,7 +440,7 @@ hier 通过内联 q）。
   （本版本新哈希；reg-q 改变了 flat 语义）。
 * 与独立 Python 预言机逐字节相同（`reference.matches = true`，
   同一个 SHA256）。
-* w=8 加速比 **7.83× ≥ 7.0×**；任务池探针实测并发度 7.19–7.31，8 个槽位。
+* w=8 加速比 **7.83× ≥ 7.0×**。
 * 单叶子 Work（microbench，3 次取中位）：中位 10.68 µs、最小 5.42 µs、
   最大 18.39 µs。
 
@@ -498,7 +474,7 @@ top 派发 3 个 group，每个 group Work 在 worker 线程上再 `run` 10/12/2
 |---|---|---|---|
 | 1 | High | 已修：worker 批次期间置位自己的 `busy_`，嵌套 `run()` 走内联 | `CppWorkOutlining.h:313-321` |
 | 2 | Medium | 已修：tag 偏移到 `[1, 2^30]`，永不等于 `kEmpty`/`kDone` | `CppWorkOutlining.h:233-238` |
-| 3 | Medium | 已修：`probe::n` 改 `std::atomic<unsigned>` + relaxed `fetch_add` | `CppWorkOutlining.h:174-185`，`bench_driver.cpp:62/71` |
+| 3 | Medium | 已随探针移除：诊断通道不再随本 PR 提供，竞争点消失 | `CppWorkOutlining.h`、`bench_driver.cpp`（探针段已删） |
 | 4 | Medium | 已核实并修：CollectionOp 任务成本不再为 0 | `HardwareEmitCppDefinition.cpp:355-392` |
 | 5 | High | 已核实并修：`parallelLevel` BFS 纳入 CollectionOp | `HardwareEmitCommon.cpp:661-691` |
 
@@ -509,9 +485,8 @@ top 派发 3 个 group，每个 group Work 在 worker 线程上再 `run` 10/12/2
 2. **generation tag 回绕**：核实 `tagOf` 原来取 31 位，`gen = 2^31` 时
    tag=0=`kEmpty`。改为 `((gen & 0x3fffffff) + 1) << 32`：tag 取值
    `[2^32, 2^62]`，既不为 0（`kEmpty`），也不等于 `2^63`（`kDone`）。
-3. **probe 竞争**：核实 `n++` 与 `ev[]` 无同步。`n` 改原子计数、`fetch_add`
-   用 relaxed；`ev[k]` 由唯一 k 写入，因此无数据竞争。这是诊断通道，允许
-   512 条以后丢事件，但不得 UB。driver 的清零/读取改为 `store`/`load`。
+3. **probe 竞争**：核实 `n++` 与 `ev[]` 无同步。该诊断通道整体移出本 PR，
+   相关代码不再生成，竞争点随之消失；这不是对原竞争的修复，而是删除该通道。
 4. **Collection 任务成本为 0**：核实——修复前 `taskCost` 只
    `dyn_cast<ac::InstanceOp>(task)`，而 `getIndependentWorkSubtrees` 的返回
    同时包含 `CollectionOp` 与 `InstanceOp`；collection 任务因此拿到

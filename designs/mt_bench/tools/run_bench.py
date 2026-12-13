@@ -34,60 +34,6 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def probe(path: Path, binary: Path, env, steps: int, workers: int):
-    env = dict(
-        env,
-        PYC_WORKERS=str(workers),
-        PYC_BENCH_PROBE=str(path),
-        PYC_PROBE_STEPS=str(steps),
-        PYC_SOURCE_CHECKS="0",
-    )
-    run([str(binary), "1", "/tmp/mt_bench/probe-out.bin"], env)
-    steps_rows, events = [], []
-    for line in path.read_text().splitlines():
-        parts = line.split(",")
-        if parts[0] == "STEP":
-            steps_rows.append(
-                {
-                    "step": int(parts[1]),
-                    "phase": int(parts[2]),
-                    "wall_us": float(parts[3]),
-                    "recorded": int(parts[4]),
-                }
-            )
-        elif parts[0] == "EV":
-            events.append(
-                {
-                    "step": int(parts[1]),
-                    "phase": int(parts[2]),
-                    "task": int(parts[3]),
-                    "slot": int(parts[4]),
-                    "t0": float(parts[5]),
-                    "t1": float(parts[6]),
-                    "dur_us": float(parts[7]),
-                }
-            )
-    analysis = []
-    for row in steps_rows:
-        chosen = [
-            e for e in events if e["step"] == row["step"] and e["phase"] == row["phase"]
-        ]
-        if not chosen:
-            continue
-        span = max(e["t1"] for e in chosen) - min(e["t0"] for e in chosen)
-        busy = sum(e["dur_us"] for e in chosen)
-        slots = sorted({e["slot"] for e in chosen})
-        row.update(
-            span_us=round(span, 2),
-            busy_us=round(busy, 2),
-            observed_concurrency=round(busy / span, 2) if span else 0.0,
-            slots_used=len([s for s in slots if s >= 0]),
-            events=len(chosen),
-        )
-        analysis.append(row)
-    return {"step_walls": steps_rows, "analysis": analysis, "workers": workers}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True)
@@ -160,9 +106,6 @@ def main():
             per_leaf[name] = min(per_leaf.get(name, 1e9), median)
             per_leaf_min[name] = min(per_leaf_min.get(name, 1e9), minimum)
 
-    probe_w8 = probe(args.out / "probe-w8.csv", binary, env, 2, 8)
-    probe_w1 = probe(args.out / "probe-w1.csv", binary, env, 2, 1)
-
     reference = None
     if receipt.get("variant") == "flat":
         reference = args.out / "reference.bin"
@@ -203,8 +146,6 @@ def main():
         "per_leaf_median_us": statistics.median(per_leaf.values()) if per_leaf else 0,
         "per_leaf_min_us": min(per_leaf.values()) if per_leaf else 0,
         "per_leaf_max_us": max(per_leaf.values()) if per_leaf else 0,
-        "probe_w8": probe_w8,
-        "probe_w1": probe_w1,
         "reference": reference,
     }
     (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
@@ -224,13 +165,6 @@ def main():
     min_us = results["per_leaf_min_us"]
     max_us = results["per_leaf_max_us"]
     print(f"per-leaf Work us: median {median_us:.2f} min {min_us:.2f} max {max_us:.2f}")
-    for row in probe_w8["analysis"]:
-        print(
-            f"probe w8 step {row['step']} phase {row['phase']} "
-            f"wall {row['wall_us']:.1f} us recorded {row['events']} "
-            f"span {row['span_us']:.1f} us busy {row['busy_us']:.1f} us "
-            f"concurrency {row['observed_concurrency']:.2f} slots {row['slots_used']}"
-        )
     return 0
 
 

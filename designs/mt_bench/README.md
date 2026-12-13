@@ -89,17 +89,20 @@ reg-q 版本的实测构建耗时：flat 47.1 s、hier 46.2 s、hier-nested 47.0
     # 单次：<cycles> <output.bin>，环境变量 PYC_WORKERS 控制线程数
     PYC_WORKERS=8 PYC_SOURCE_CHECKS=0 /tmp/mt_bench/flat/build/mt_runner 700 /tmp/out.bin
 
-    # 完整测量：w=1/2/4/8 各 3 次、sha256、逐叶子时长、任务池探针
+    # 完整测量：w=1/2/4/8 各 3 次、sha256、逐叶子时长
     python3 tools/run_bench.py --build /tmp/mt_bench/flat             --out /tmp/mt_bench/flat-results --cycles 700 --reps 3
 
 测量结果在 `/tmp/mt_bench/<variant>-results/results.json`。
 
 ## 测量摘要（历史基线 74a0078d，700 周期，3 次取中位）
 
-| 视图 | 任务 | w=1 | w=2 | w=4 | w=8 | 并发度(w=8) |
-|---|---|---|---|---|---|---|
-| flat | 42 | 1.1159 s | 1.95× | 3.97× | **8.34×** | 7.40–7.68 |
-| hier | 3 | 0.9428 s | 1.33× | 1.32× | **1.30×** | 1.27–1.31 |
+| 视图 | 任务 | w=1 | w=2 | w=4 | w=8 |
+|---|---|---|---|---|---|
+| flat | 42 | 1.1159 s | 1.95× | 3.97× | **8.34×** |
+| hier | 3 | 0.9428 s | 1.33× | 1.32× | **1.30×** |
+
+原表还有一列“并发度(w=8)”，来自任务池内置探针；该探针已从本 PR 移除，
+这一列不再复现，也不再作为验收依据。
 
 ## 正确性
 
