@@ -332,8 +332,12 @@ private:
       items[i].work(items[i].instance);
       frame->done.fetch_add(1, std::memory_order_release);
     }
-    while (frame->done.load(std::memory_order_acquire) < size)
+    // The last claimed task may be running on another thread; help other
+    // frames instead of spinning idle until this one finishes.
+    while (frame->done.load(std::memory_order_acquire) < size) {
+      help_frames();
       __builtin_ia32_pause();
+    }
     // next is already past size, so no thread can claim this batch again,
     // and done == size means no claimed task is still running.
     frame->items.store(nullptr, std::memory_order_release);
