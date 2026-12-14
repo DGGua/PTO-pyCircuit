@@ -167,8 +167,16 @@ inline llvm::StringRef cppWorkModulePoolSupport() {
 // Resident worker pool with a two-deep mailbox per worker: the dispatcher keeps
 // the next task queued so a finished task is followed immediately by the next
 // one, and the workers spin on their own mailbox instead of blocking. Threads
-// live for the whole run; PYC_WORKERS sets how many there are. A thread already
-// inside a batch runs a nested batch inline.
+// live for the whole run; PYC_WORKERS sets how many there are.
+//
+// A batch started from inside a batch has no mailbox of its own: the calling
+// thread already owns an outer slot and the outer generation is still live.
+// Such a nested batch is published as a frame instead. Its leader runs its own
+// share of the frame, and every thread that is currently idle - a worker
+// waiting for its next mailbox tag, a worker inside a batch without a task,
+// and the dispatching thread between hand-outs - steals one task from it. A
+// frame stays published until its last task reports done, so the leader never
+// reads a child's results early.
 
 class pyc_module_pool {
 public:
@@ -187,7 +195,11 @@ public:
 
   void run(std::span<const gfsim::WorkItem> items) {
     if (items.empty()) return;
-    if (workers_ <= 1 || items.size() <= 1 || busy_) {
+    if (busy_ && items.size() > 1) {
+      run_nested(items);
+      return;
+    }
+    if (busy_ || workers_ <= 1 || items.size() <= 1) {
       for (const gfsim::WorkItem &it : items) it.work(it.instance);
       return;
     }
@@ -211,6 +223,7 @@ public:
 private:
   static constexpr std::size_t kMaxWorkers = 64;
   static constexpr std::size_t kDepth = 2;
+  static constexpr std::size_t kMaxFrames = 128;
   static constexpr std::uint64_t kEmpty = 0;
   static constexpr std::uint64_t kDone = 0x80000000ull << 32;
   static constexpr std::uint64_t kIndexMask = 0xffffffffull;
@@ -228,6 +241,24 @@ private:
     Slot s[kDepth];
     std::atomic<std::size_t> finished{0};
   };
+  // One published nested batch. head packs the batch's generation with its
+  // size, next packs the same generation with the number of claimed tasks,
+  // and the frame is handed back only after every claimed task reported done.
+  // The generation is what makes reuse safe: a thread that looked at a frame
+  // while an older batch owned it cannot claim a task of the newer batch,
+  // because its claim compares against the generation it observed. The
+  // members carry no default initializer: GCC rejects an in-class static
+  // definition of a member whose type still needs one, so the array is
+  // value-initialized instead.
+  struct alignas(64) Frame {
+    std::atomic<const gfsim::WorkItem *> items;
+    std::atomic<std::uint64_t> head;
+    std::atomic<std::uint64_t> next;
+    std::atomic<std::size_t> done;
+  };
+  static inline Frame frames_[kMaxFrames]{};
+  static inline std::atomic<unsigned> frame_hi_{0};
+  static inline std::atomic<std::uint64_t> frame_generation_{0};
 
   explicit pyc_module_pool(std::size_t workers)
       : workers_(workers < 1 ? 1 : (workers > kMaxWorkers ? kMaxWorkers : workers)) {
@@ -280,7 +311,103 @@ private:
           finished += slots_[w].finished.load(std::memory_order_acquire);
         if (finished >= size) return;
       }
+      // Only help once every task of this batch has been handed out, so
+      // a steal never delays the next hand-out.
+      if (next >= size) help_frames();
       __builtin_ia32_pause();
+    }
+  }
+
+  // Publish a nested batch as a frame, run this thread's share of it, and
+  // return only once every task another thread stole has finished.
+  void run_nested(std::span<const gfsim::WorkItem> items) {
+    Frame *frame = acquire_frame(items.data(), items.size());
+    if (!frame) {
+      for (const gfsim::WorkItem &it : items) it.work(it.instance);
+      return;
+    }
+    const std::size_t size = items.size();
+    for (;;) {
+      const std::uint64_t claimed =
+          frame->next.fetch_add(1, std::memory_order_relaxed);
+      const std::size_t i = static_cast<std::size_t>(claimed & kIndexMask);
+      if (i >= size) break;
+      items[i].work(items[i].instance);
+      frame->done.fetch_add(1, std::memory_order_release);
+    }
+    while (frame->done.load(std::memory_order_acquire) < size)
+      __builtin_ia32_pause();
+    // next is already past size, so no thread can claim this batch again,
+    // and done == size means no claimed task is still running.
+    frame->items.store(nullptr, std::memory_order_release);
+  }
+
+  // Claim a free frame and publish the batch as a new generation. items is
+  // written before the next store that publishes the generation, so a thread
+  // that wins a claim of this generation already sees the item array.
+  Frame *acquire_frame(const gfsim::WorkItem *items, std::size_t size) {
+    if (size > kIndexMask) return nullptr;
+    for (std::size_t f = 0; f < kMaxFrames; ++f) {
+      Frame &frame = frames_[f];
+      const gfsim::WorkItem *expected = nullptr;
+      if (!frame.items.compare_exchange_strong(expected, items,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed))
+        continue;
+      const std::uint64_t generation =
+          frame_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
+      frame.head.store((generation << 32) | static_cast<std::uint64_t>(size),
+                       std::memory_order_relaxed);
+      frame.done.store(0, std::memory_order_relaxed);
+      frame.next.store(generation << 32, std::memory_order_release);
+      unsigned hi = frame_hi_.load(std::memory_order_relaxed);
+      while (hi < f + 1 &&
+             !frame_hi_.compare_exchange_weak(hi, static_cast<unsigned>(f + 1),
+                                              std::memory_order_release,
+                                              std::memory_order_relaxed)) {
+      }
+      return &frame;
+    }
+    return nullptr;
+  }
+
+  // Steal one task from the newest published frame. Only called when the
+  // caller has no work of its own, so the mailbox stays the fast path.
+  static void help_frames() {
+    const unsigned hi = std::min<unsigned>(
+        frame_hi_.load(std::memory_order_acquire),
+        static_cast<unsigned>(kMaxFrames));
+    for (unsigned f = hi; f-- > 0;) {
+      Frame &frame = frames_[f];
+      const std::uint64_t head = frame.head.load(std::memory_order_acquire);
+      const std::uint64_t generation = head >> 32;
+      const std::size_t size = static_cast<std::size_t>(head & kIndexMask);
+      std::uint64_t claim = frame.next.load(std::memory_order_relaxed);
+      // Both halves must describe the same generation, otherwise the frame
+      // has already moved on to another batch.
+      if ((claim >> 32) != generation) continue;
+      const std::size_t i = static_cast<std::size_t>(claim & kIndexMask);
+      if (i >= size) continue;
+      if (!frame.next.compare_exchange_weak(claim, claim + 1,
+                                            std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+        continue;
+      // The successful claim proves this frame is still in that generation
+      // and that the batch cannot retire before the task reports done, so
+      // the item array below belongs to the claimed batch.
+      const gfsim::WorkItem *items = frame.items.load(std::memory_order_acquire);
+      if (!items) continue;
+      // A thread outside a batch can still execute a module Work that
+      // dispatches children; those must publish frames instead of starting
+      // a second top-level batch.
+      struct BusyScope {
+        BusyScope() : saved_(busy_) { busy_ = true; }
+        ~BusyScope() { busy_ = saved_; }
+        bool saved_;
+      } busyScope;
+      items[i].work(items[i].instance);
+      frame.done.fetch_add(1, std::memory_order_release);
+      return;
     }
   }
 )cpp";
@@ -291,14 +418,16 @@ private:
     for (;;) {
       while (generation_.load(std::memory_order_acquire) == seen) {
         if (retire_.load(std::memory_order_relaxed)) return;
+        help_frames();
         __builtin_ia32_pause();
       }
       if (retire_.load(std::memory_order_relaxed)) return;
       seen = generation_.load(std::memory_order_acquire);
       const std::uint64_t tag = tagOf(seen);
       const gfsim::WorkItem *batch = batch_.load(std::memory_order_relaxed);
-      // A nested batch started by Work on this worker must run inline instead
-      // of resetting the shared mailbox while the outer batch is still live.
+      // A batch started by Work on this worker must not reset the shared
+      // mailbox while the outer batch is still live, so it goes through the
+      // frame stack instead.
       struct BusyScope {
         BusyScope() { busy_ = true; }
         ~BusyScope() { busy_ = false; }
@@ -324,6 +453,7 @@ private:
         if (stop) break;
         if (!acted) {
           if (generation_.load(std::memory_order_acquire) != seen) break;
+          help_frames();
           __builtin_ia32_pause();
         }
       }
