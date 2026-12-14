@@ -338,12 +338,12 @@ expect 的子树，必须靠 `PYC_SPLIT_RELAX=1`（以及 `PYC_SPLIT_EXCLUSIVE_M
 | 4 | Medium | 已核实并修：CollectionOp 任务成本不再为 0 | `HardwareEmitCppDefinition.cpp:355-392` |
 | 5 | High | 已核实并修：`parallelLevel` BFS 纳入 CollectionOp | `HardwareEmitCommon.cpp:661-691` |
 
-4. **Collection 任务成本为 0**：`taskCost` 只 `dyn_cast<ac::InstanceOp>(task)`，而
+1. **Collection 任务成本为 0**：`taskCost` 只 `dyn_cast<ac::InstanceOp>(task)`，而
    返回同时包含 `CollectionOp` 与 `InstanceOp`；collection 任务拿到 `callee=nullptr`
    并返回 0，被 LPT 排到最后。修复：collection 用 `resolveCallee(CollectionOp)`、
    `bindInstance(CollectionOp, …)` 和 `resolveShape` 的元素数作为 per-lane 倍数。
    mt_bench 没有 collection，排序与任务数不变（hier 3、hier-nested 45）。
-5. **parallelLevel 跳过 collection 分支**：BFS 只 `dyn_cast<ac::InstanceOp>`，collection
+2. **parallelLevel 跳过 collection 分支**：BFS 只 `dyn_cast<ac::InstanceOp>`，collection
    的 callee 永不进入 `parallelLevels_`，返回 `~0u`，`level < depth` 永远为假。修复：
    BFS 同时接受 `CollectionOp` 的 callee；一个 collection 在委派判定里就是一个独立
    子树，所以按一个 child 参与 branching 判定，子 level = `level + (branching ? 1 : 0)`。
