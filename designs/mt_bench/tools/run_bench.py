@@ -1,6 +1,6 @@
 """Measure an mt_bench build: worker sweep, byte-identical outputs, per-leaf Work.
 
-    python3 tools/run_bench.py --build /tmp/mt_bench/flat --out /tmp/mt_bench/flat-results
+    python3 tools/run_bench.py --build /tmp/mt_bench/hier --out /tmp/mt_bench/hier-results
 
 Writes results.json and prints a markdown table. Runs the native simulator with
 PYC_WORKERS=1/2/4/8 three times each, hashes every output, and measures each
@@ -106,24 +106,22 @@ def main():
             per_leaf[name] = min(per_leaf.get(name, 1e9), median)
             per_leaf_min[name] = min(per_leaf_min.get(name, 1e9), minimum)
 
-    reference = None
-    if receipt.get("variant") == "flat":
-        reference = args.out / "reference.bin"
-        run(
-            [
-                sys.executable,
-                str(Path(__file__).with_name("reference_model.py")),
-                "--cycles",
-                str(args.cycles),
-                "--out",
-                str(reference),
-            ],
-            env,
-        )
-        reference = {
-            "sha256": sha256(reference),
-            "matches": sha256(reference) == sorted(set(hashes.values()))[0],
-        }
+    reference = args.out / "reference.bin"
+    run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("reference_model.py")),
+            "--cycles",
+            str(args.cycles),
+            "--out",
+            str(reference),
+        ],
+        env,
+    )
+    reference = {
+        "sha256": sha256(reference),
+        "matches": sha256(reference) == sorted(set(hashes.values()))[0],
+    }
 
     results = {
         "variant": receipt.get("variant"),

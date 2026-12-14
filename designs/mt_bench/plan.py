@@ -7,9 +7,7 @@ code stays O(1) while the runtime work grows linearly with the table size.
 Every leaf also keeps a register-backed `snap` output: Work stores the
 pre-update accumulator plus one into it, so the compiler keeps a real register
 q instead of folding the copy away. The port is the old-Q snapshot of that
-register, and the flat top folds all 42 snapshots into its hash after the pool
-batch, which is the "parent reads a child register output after run()" WAR path
-the scheduler must preserve.
+register; the two-level hierarchy leaves it unread.
 
 Leaf sizes are calibrated on this machine: one table entry costs about 32.7 ns
 of Work (two lane loops per entry: one indexed read and one indexed write).
@@ -71,6 +69,11 @@ LEAF_SIZES = [
 ]
 
 GROUP_SIZES = {"A": 10, "B": 12, "C": 20}
+
+# Seed offsets the top applies to each group, and the weights it mixes the
+# three group results with.
+GROUP_SEEDS = {"A": 61, "B": 4093, "C": 65521}
+GROUP_WEIGHTS = {"A": 3, "B": 5, "C": 7}
 
 
 # Per-leaf input salt, accumulator seed and snapshot seed.

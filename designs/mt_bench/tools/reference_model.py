@@ -1,9 +1,9 @@
 """Independent Python oracle for the mt_bench hash chain.
 
-Reproduces the leaf read-modify-write, the register-backed snapshot output, the
-group xor tree and the top hash, without looking at the simulator output. The
-observable is the per-cycle u32 value that bench_driver samples after the
-clock-high Step.
+Reproduces the leaf read-modify-write, the group xor tree and the top hash
+without looking at the simulator output. Models the committed hierarchical
+assembly (top -> 3 groups -> 42 leaves). The observable is the per-cycle u32
+value that bench_driver samples after the clock-high Step.
 
     python3 tools/reference_model.py --cycles 128 --out /tmp/ref.bin
 """
@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from plan import (  # noqa: E402
+    GROUP_SEEDS,
+    GROUP_WEIGHTS,
     LEAF_SIZES,
     group_members,
     leaf_init,
@@ -80,18 +82,17 @@ def run(cycles, commits_per_cycle=1):
     for cycle in range(cycles):
         seed = (0x9E3779B9 * (cycle + 1) + 0x12345678) & MASK32
         mixed = 0
-        snapshots = 0
         for name, group in members.items():
+            group_seed = (seed ^ GROUP_SEEDS[name]) & MASK32
             values = []
             for index in group:
                 value = 0
-                snap = 0
                 for _ in range(commits_per_cycle):
-                    value, snap = leaves[index].work((seed ^ leaf_salt(index)) & MASK32)
+                    value, _snap = leaves[index].work(
+                        (group_seed ^ leaf_salt(index)) & MASK32
+                    )
                 values.append(value)
-                snapshots ^= snap
-            mixed ^= (xor_tree(values) ^ seed) * {"A": 3, "B": 5, "C": 7}[name]
-        mixed = (mixed ^ snapshots) & MASK32
+            mixed ^= xor_tree(values) * GROUP_WEIGHTS[name]
         hash_value = (hash_value * 1664525 + mixed + 1013904223) & MASK32
         outputs.append(hash_value)
     return outputs

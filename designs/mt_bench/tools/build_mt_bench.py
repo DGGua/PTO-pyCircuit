@@ -9,9 +9,6 @@ Variants:
   hier-nested: the same hierarchy at depth 2: the top dispatches the 3 groups,
         and each group Work starts a nested leaf batch. Used to exercise the
         resident pool's nested-batch path (PYC_PARALLEL_DEPTH=2).
-  flat: the 42 leaves are top-level instances (the compiler only delegates a
-        module's direct children), so the top dispatches 42 leaf tasks; the
-        3 group modules stay in the hierarchy as aggregators.
 
 Artifacts stay outside the repository; the script only writes --output.
 """
@@ -41,11 +38,6 @@ VARIANTS = {
             "PYC_SPLIT_RELAX": "1",
             "PYC_SPLIT_EXCLUSIVE_MEM": "1",
         },
-    },
-    "flat": {
-        "top": "mt_bench.top_flat.MTBenchTop",
-        "units": ["leaves", "groups_flat", "top_flat"],
-        "flags": {"PYC_PARALLEL_DEPTH": "2", "PYC_SPLIT_RELAX": "1"},
     },
     "hier-nested": {
         "top": "mt_bench.top_hier.MTBenchTop",

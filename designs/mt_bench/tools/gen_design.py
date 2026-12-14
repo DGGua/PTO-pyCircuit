@@ -15,6 +15,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from plan import (  # noqa: E402
+    GROUP_SEEDS,
+    GROUP_WEIGHTS,
     LEAF_SIZES,
     group_members,
     leaf_init,
@@ -127,40 +129,8 @@ def groups_hier_source(members: dict[str, list[int]]) -> list[str]:
     return body
 
 
-def groups_flat_source(members: dict[str, list[int]]) -> list[str]:
-    body = list(HEADER)
-    for name, group in members.items():
-        body += [
-            f"# group {name}: aggregation of {len(group)} leaf outputs",
-            "@ac.module",
-            f"def Group{name}(",
-            "    seed: ac.u32,",
-        ]
-        body += [f"    v{slot:02d}: ac.u32," for slot in range(len(group))]
-        body += [
-            ") -> ac.u32:",
-            "    step: ac.u32 = 0",
-            "",
-            "    @ac.rule",
-            "    def consume() -> ac.u32:",
-            # One hardware xor tree; the formatter must not wrap the single
-            # expression that the compiler captures as the aggregation.
-            "        # fmt: off",
-            "        total: ac.u32 = "
-            + xor_tree([f"v{slot:02d}" for slot in range(len(group))])
-            + " ^ seed",
-            "        # fmt: on",
-            "        step = step + 1",
-            "        return total",
-            "",
-            "    return consume",
-            "",
-            "",
-        ]
-    return body
-
-
 def top_hier_source() -> list[str]:
+    wa, wb, wc = (GROUP_WEIGHTS[name] for name in ("A", "B", "C"))
     return list(HEADER) + [
         "from mt_bench.groups_hier import GroupA, GroupB, GroupC",
         "",
@@ -168,74 +138,19 @@ def top_hier_source() -> list[str]:
         "# Strict two-level hierarchy: top -> 3 group modules -> 42 leaf modules.",
         "@ac.module",
         "def MTBenchTop(seed: ac.u32) -> ac.u32:",
-        "    ga = GroupA(seed ^ 61)",
-        "    gb = GroupB(seed ^ 4093)",
-        "    gc = GroupC(seed ^ 65521)",
+        f"    ga = GroupA(seed ^ {GROUP_SEEDS['A']})",
+        f"    gb = GroupB(seed ^ {GROUP_SEEDS['B']})",
+        f"    gc = GroupC(seed ^ {GROUP_SEEDS['C']})",
         "    digest: ac.u32 = 0",
         "",
         "    @ac.rule",
         "    def consume() -> ac.u32:",
-        "        mixed: ac.u32 = (ga * 3) ^ (gb * 5) ^ (gc * 7)",
+        f"        mixed: ac.u32 = (ga * {wa}) ^ (gb * {wb}) ^ (gc * {wc})",
         "        digest = digest * 1664525 + mixed + 1013904223",
         "        return digest",
         "",
         "    return consume",
     ]
-
-
-def top_flat_source(members: dict[str, list[int]]) -> list[str]:
-    imports = []
-    for group in members.values():
-        imports += [f"Leaf{index:02d}" for index in group]
-    body = list(HEADER)
-    body += ["from mt_bench.leaves import ("]
-    body += [f"    {name}," for name in imports]
-    body += [
-        ")",
-        "from mt_bench.groups_flat import GroupA, GroupB, GroupC",
-        "",
-        "",
-        "# Flat delegation view: the 42 leaves are top-level instances because the",
-        "# compiler only delegates a module's direct children. The 3 group modules",
-        "# aggregate their outputs and own the group counters. The consume Rule also",
-        "# folds every register-backed snapshot output, so the parent Work reads child",
-        "# register q values after the pool batch.",
-        "@ac.module",
-        "def MTBenchTop(seed: ac.u32) -> ac.u32:",
-    ]
-    for name, group in members.items():
-        for slot, index in enumerate(group):
-            body += [
-                f"    {name.lower()}{slot:02d}, {name.lower()}{slot:02d}_snap = "
-                f"Leaf{index:02d}(seed ^ {leaf_salt(index)})"
-            ]
-    for name, group in members.items():
-        body += [f"    g{name.lower()} = Group{name}(", "        seed,"]
-        body += [f"        {name.lower()}{slot:02d}," for slot in range(len(group))]
-        body += ["    )"]
-    snapshots = [
-        f"{name.lower()}{slot:02d}_snap"
-        for name, group in members.items()
-        for slot in range(len(group))
-    ]
-    body += [
-        "    digest: ac.u32 = 0",
-        "",
-        "    @ac.rule",
-        "    def consume() -> ac.u32:",
-        "        mixed: ac.u32 = (ga * 3) ^ (gb * 5) ^ (gc * 7)",
-        # One hardware xor tree; the formatter must not wrap the single
-        # expression that the compiler captures as the aggregation.
-        "        # fmt: off",
-        "        snapshot: ac.u32 = " + xor_tree(snapshots),
-        "        # fmt: on",
-        "        mixed = mixed ^ snapshot",
-        "        digest = digest * 1664525 + mixed + 1013904223",
-        "        return digest",
-        "",
-        "    return consume",
-    ]
-    return body
 
 
 def main() -> int:
@@ -243,9 +158,7 @@ def main() -> int:
     SRC.mkdir(parents=True, exist_ok=True)
     write("leaves.py", leaves_source())
     write("groups_hier.py", groups_hier_source(members))
-    write("groups_flat.py", groups_flat_source(members))
     write("top_hier.py", top_hier_source())
-    write("top_flat.py", top_flat_source(members))
     return 0
 
 
