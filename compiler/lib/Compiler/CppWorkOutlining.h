@@ -311,9 +311,6 @@ private:
           finished += slots_[w].finished.load(std::memory_order_acquire);
         if (finished >= size) return;
       }
-      // Only help once every task of this batch has been handed out, so
-      // a steal never delays the next hand-out.
-      if (next >= size) help_frames();
       __builtin_ia32_pause();
     }
   }
