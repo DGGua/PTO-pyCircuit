@@ -741,15 +741,25 @@ LogicalResult BehavioralEmitter::emitWires(
     order = previewOrder;
   }
   PreparationSchedule parallel;
+  const SmallVector<AdaptiveBatch> *adaptivePlan = nullptr;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
-    if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
+    const auto level = parallelLevels.find(*preparingModule);
+    if (parallelDepth != 0 && level != parallelLevels.end() &&
+        level->second == 0) {
+      // Stage one overlaps only the top body. Nested batches need the
+      // reentrant runtime and are left to a later depth.
+      planAdaptiveBatches(*preparingModule, needed, order);
+      if (!adaptiveBatches[*preparingModule].empty())
+        adaptivePlan = &adaptiveBatches[*preparingModule];
+    } else if (!definition.explicitDomains && definition.clockedCalls.size() >= 2) {
       parallel = planPreparationBatches(*preparingModule, needed);
       if (!parallel.batches.empty())
         order = parallel.order;
     }
   }
   unsigned batchOrdinal = 0;
+  unsigned adaptiveOrdinal = 0;
   GroupKnownness knownness;
   for (unsigned index : order) {
     if (!needed.test(index) || emitted.test(index))
@@ -765,6 +775,16 @@ LogicalResult BehavioralEmitter::emitWires(
       continue;
     }
     if (index >= definition.firstClockedCallNode()) {
+      if (adaptivePlan && adaptiveOrdinal < adaptivePlan->size() &&
+          index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
+        const auto &batch = (*adaptivePlan)[adaptiveOrdinal];
+        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix)))
+          return failure();
+        for (unsigned call : batch.calls)
+          emitted.set(call);
+        ++adaptiveOrdinal;
+        continue;
+      }
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
