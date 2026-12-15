@@ -1632,8 +1632,14 @@ BehavioralEmitter::graphWire(Value value,
     return failure();
   if (isa<ac::TableType>(value.getType())) {
     unsigned index = values->second.front();
-    if (!available || llvm::is_contained(*available, index))
+    if (!available)
       return wireName(index);
+    // A Table of records has one dependency wire per logical row field,
+    // each carrying the same packed Table representation. A projected lookup
+    // may depend on a later field rather than the first wire.
+    for (unsigned candidate : values->second)
+      if (llvm::is_contained(*available, candidate))
+        return wireName(candidate);
     return graphType(definition.wires[index], tableWireTypes) + "::unknown()";
   }
   auto type = typedWire(value.getType(), site);
