@@ -38,7 +38,106 @@ void BehavioralEmitter::planAdaptiveBatches(unsigned module,
   auto &batches = adaptiveBatches[module];
   batches.clear();
   const auto &definition = program.definitions[module];
+  const unsigned calls = definition.clockedCalls.size();
+  if (calls < 2)
+    return;
+  const unsigned firstCall = definition.firstClockedCallNode();
+  const unsigned nodes = definition.order.size();
+
+  // Position of every emitted node in this body's walk order. Preparations
+  // batched together run at the walk position of the run's first member, so
+  // all constraints below are phrased over these positions.
+  llvm::DenseMap<unsigned, unsigned> position;
+  for (auto [at, node] : llvm::enumerate(order))
+    if (needed.test(node))
+      position.try_emplace(node, at);
+
+  // Direct dependencies, extended by the availability sources a prepare
+  // expression reads. Unemitted nodes cannot constrain the emitted order.
+  llvm::SmallVector<SmallVector<unsigned>> dependencies(nodes);
+  for (unsigned node : order) {
+    if (!needed.test(node))
+      continue;
+    auto &edges = dependencies[node];
+    edges.append(definition.dependencies(node).begin(),
+                 definition.dependencies(node).end());
+    if (node < firstCall)
+      continue;
+    const auto &call = definition.clockedCalls[node - firstCall];
+    const auto &child = program.definitions[call.definition];
+    auto operation = call.operation;
+    for (const auto &input : child.inputAvailability) {
+      if (definition.wireAvailability.empty())
+        continue;
+      Value actual = operation.getInputs()[input.port];
+      auto leaves = definition.valueWires.find(actual);
+      if (leaves == definition.valueWires.end())
+        continue;
+      auto leaf = llvm::find_if(leaves->second, [&](unsigned wire) {
+        return definition.wires[wire].endpoint.path == input.path;
+      });
+      if (leaf == leaves->second.end())
+        continue;
+      for (const auto &source : definition.wireAvailability[*leaf]) {
+        using Kind = gfir::StructuredAvailabilitySource::Kind;
+        switch (source.kind) {
+        case Kind::Input:
+        case Kind::FieldInput:
+          break;
+        case Kind::Rule:
+          edges.push_back(definition.wires.size() + source.index);
+          break;
+        case Kind::ChildOutput:
+        case Kind::ChildField:
+          edges.push_back(firstCall + source.index);
+          break;
+        case Kind::PureOutput:
+          edges.push_back(source.index);
+          break;
+        case Kind::Select:
+          edges.push_back(definition.availabilitySelects[source.index].wire);
+          break;
+        }
+      }
+    }
+  }
+
+  // Which clocked calls each node transitively reads, and the walk position
+  // of the first reader of each call. Dependencies precede their users in the
+  // walk, so one forward pass settles both.
+  const unsigned unread = ~0u;
+  llvm::SmallVector<llvm::BitVector> reads(nodes, llvm::BitVector(calls));
+  SmallVector<unsigned> firstReader(calls, unread);
+  SmallVector<unsigned> latestDependency(nodes, unread);
+  for (unsigned node : order) {
+    if (!needed.test(node))
+      continue;
+    auto &mine = reads[node];
+    if (node >= firstCall)
+      mine.set(node - firstCall);
+    for (unsigned dep : dependencies[node]) {
+      if (!needed.test(dep))
+        continue;
+      unsigned reach = std::max(position[dep],
+                                latestDependency[dep] == unread
+                                    ? 0u
+                                    : latestDependency[dep]);
+      mine |= reads[dep];
+      latestDependency[node] =
+          latestDependency[node] == unread
+              ? reach
+              : std::max(latestDependency[node], reach);
+    }
+    const unsigned self = node >= firstCall ? node - firstCall : unread;
+    for (unsigned call : mine.set_bits())
+      if (call != self && firstReader[call] == unread)
+        firstReader[call] = position[node];
+  }
+
   SmallVector<unsigned> run;
+  unsigned front = unread;
+  unsigned readerCut = unread;
+  llvm::BitVector members(calls);
   auto flush = [&] {
     if (run.size() >= 2) {
       AdaptiveBatch batch;
@@ -47,14 +146,29 @@ void BehavioralEmitter::planAdaptiveBatches(unsigned module,
       batches.push_back(std::move(batch));
     }
     run.clear();
+    members.reset();
+    front = unread;
+    readerCut = unread;
   };
   for (unsigned node : order) {
-    if (!needed.test(node))
+    if (!needed.test(node) || node < firstCall)
       continue;
-    if (node >= definition.firstClockedCallNode())
-      run.push_back(node);
-    else
+    const unsigned at = position[node];
+    // No batch member may sit in this call's transitive dependencies, no
+    // batch member may be read before this call joins the run, and every
+    // dependency of this call must already be emitted when the run opens.
+    if (members.anyCommon(reads[node]) ||
+        (front != unread &&
+         (readerCut <= at ||
+          (latestDependency[node] != unread &&
+           latestDependency[node] >= position[front]))))
       flush();
+    run.push_back(node);
+    members.set(node - firstCall);
+    if (front == unread)
+      front = node;
+    if (firstReader[node - firstCall] != unread)
+      readerCut = std::min(readerCut, firstReader[node - firstCall]);
   }
   flush();
 }
