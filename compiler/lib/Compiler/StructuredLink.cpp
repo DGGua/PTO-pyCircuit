@@ -591,13 +591,19 @@ private:
       }
     }
     Operation *definition = handle.getDefiningOp();
-    if (!definition || !SymbolTable::getSymbolName(definition))
+    // Plain attribute probe: declaration handles may name ops that carry a
+    // sym_name without implementing the Symbol interface.
+    if (!definition || !definition->getAttrOfType<mlir::StringAttr>(
+                           mlir::SymbolTable::getSymbolAttrName()))
       return failure();
     return definition;
   }
 
   FlatSymbolRefAttr reference(Operation *op) {
-    return FlatSymbolRefAttr::get(SymbolTable::getSymbolName(op));
+    // Declaration handles may name ops that carry a sym_name without
+    // implementing the Symbol interface; read the attribute directly.
+    return FlatSymbolRefAttr::get(op->getAttrOfType<StringAttr>(
+        SymbolTable::getSymbolAttrName()));
   }
 
   Operation *insertPrefixes(ArrayRef<Operation *> operations, Block *destination,
@@ -908,8 +914,7 @@ private:
                    Operation *site) {
     if (!activeSpecializations_.insert(source).second)
       return site->emitOpError("module instance graph is cyclic");
-    auto leave = llvm::make_scope_exit(
-        [&] { activeSpecializations_.erase(source); });
+    auto leave = llvm::scope_exit([&] { activeSpecializations_.erase(source); });
     if (failed(specializationBudget_.debit(1, site)))
       return failure();
 
@@ -1148,7 +1153,8 @@ private:
         }
       }
       for (Operation &op : unit.body.getBody()->getOperations()) {
-        StringAttr name = SymbolTable::getSymbolName(&op);
+        StringAttr name = op.getAttrOfType<mlir::StringAttr>(
+            mlir::SymbolTable::getSymbolAttrName());
         if (!name)
           return op.emitOpError("Source ACIR top-level declaration requires a symbol");
         operationOwners_[&op] = owner;
@@ -1773,7 +1779,8 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
     if (auto function = dyn_cast<func::FuncOp>(op))
       if (function.isExternal())
         return function.emitOpError("structured helpers must be definitions");
-    if (auto name = SymbolTable::getSymbolName(&op);
+    if (auto name = op.getAttrOfType<StringAttr>(
+            SymbolTable::getSymbolAttrName());
         name && isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op))
       nominalDeclarations.insert(name.getValue());
   }

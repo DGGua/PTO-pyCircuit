@@ -19,6 +19,7 @@ class ACIR_SourceOp<string mnemonic, list<Trait> traits = []>
 def ACIR_SourceModuleOp : ACIR_SourceOp<"module", [
     Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Define one module or system of this source unit";
   let description = [{
     One module definition of the unit. Instance parameters are the
@@ -46,6 +47,7 @@ def ACIR_SourceModuleOp : ACIR_SourceOp<"module", [
 }
 
 def ACIR_SourceModuleImportOp : ACIR_SourceOp<"module.import", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare a module exported by another source unit";
   let description = [{
     The interface half of an imported module: its signature, whether it is

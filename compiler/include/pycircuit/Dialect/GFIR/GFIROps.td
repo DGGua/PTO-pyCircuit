@@ -3,6 +3,7 @@
 
 include "pycircuit/Dialect/GFIR/GFIRDialect.td"
 include "pycircuit/Dialect/ACIR/ACIRTypes.td"
+include "pycircuit/Dialect/SymbolCompat.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/RegionKindInterface.td"
 include "mlir/IR/SymbolInterfaces.td"
@@ -14,6 +15,7 @@ class GFIR_Op<string mnemonic, list<Trait> traits = []>
 def GFIR_ModuleOp : GFIR_Op<"module", [
     Symbol, SymbolTable, IsolatedFromAbove, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Define a reusable structured module graph";
   let description = [{
     The function_type owns the ordered input and output types. Body arguments
@@ -32,6 +34,7 @@ def GFIR_ModuleOp : GFIR_Op<"module", [
 }
 
 def GFIR_InstanceOp : GFIR_Op<"instance", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare a static child module instance";
   let arguments = (ins SymbolNameAttr:$sym_name, FlatSymbolRefAttr:$callee);
   let assemblyFormat = "$sym_name `of` $callee attr-dict";
@@ -116,6 +119,7 @@ def GFIR_CallOp : GFIR_Op<"call", [
 }
 
 def GFIR_PrimitiveOp : GFIR_Op<"primitive", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare a versioned executable native module contract";
   let arguments = (ins SymbolNameAttr:$sym_name, StrAttr:$native_kind,
       I64Attr:$version);
@@ -126,6 +130,7 @@ def GFIR_PrimitiveOp : GFIR_Op<"primitive", [Symbol]> {
 
 def GFIR_VarOp : GFIR_Op<"var", [Symbol,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare persistent state owned by this module instance";
   let description = [{
     Initialization and reset may use different closed values. When a
@@ -160,6 +165,7 @@ def GFIR_WriteOp : GFIR_Op<"write", [
 
 def GFIR_RuleOp : GFIR_Op<"rule", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Register an ordered autonomous transaction";
   let arguments = (ins SymbolNameAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type, Variadic<AnyType>:$captures);
@@ -179,6 +185,7 @@ def GFIR_ResultOp : GFIR_Op<"result"> {
 
 def GFIR_MethodOp : GFIR_Op<"method", [Symbol, IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Define an ordered interface in its caller transaction";
   let arguments = (ins SymbolNameAttr:$sym_name,
       TypeAttrOf<FunctionType>:$function_type, OptionalAttr<DictionaryAttr>:$writable);

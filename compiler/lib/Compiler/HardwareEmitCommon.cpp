@@ -1502,7 +1502,7 @@ rootControlSource(HardwareEmitContext &context, Value value, uint64_t owner,
           "control metadata exceeds bounded hierarchy");
     if (!visiting.insert(key).second)
       return RootControlSource{};
-    auto cleanup = llvm::make_scope_exit([&] { visiting.erase(key); });
+    auto cleanup = llvm::scope_exit([&] { visiting.erase(key); });
     const auto &scope = plan.owners[owner];
     if (auto argument = dyn_cast<BlockArgument>(value)) {
       auto *parent = argument.getOwner()->getParentOp();

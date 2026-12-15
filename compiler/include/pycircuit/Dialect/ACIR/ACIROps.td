@@ -2,6 +2,7 @@
 #define ACIR_DIALECT_ACIR_ACIROPS_TD
 
 include "pycircuit/Dialect/ACIR/ACIRTypes.td"
+include "pycircuit/Dialect/SymbolCompat.td"
 include "pycircuit/Interfaces/LogicalStateInterfaces.td"
 include "pycircuit/Interfaces/ModuleChildInterfaces.td"
 include "mlir/IR/CommonAttrConstraints.td"
@@ -14,6 +15,7 @@ class ACIR_Op<string mnemonic, list<Trait> traits = []>
     : Op<ACIR_Dialect, mnemonic, traits>;
 
 def ACIR_TypeAliasOp : ACIR_Op<"type_alias", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare one source-owned transparent logical type alias";
   let arguments = (ins StrAttr:$sym_name, DictionaryAttr:$target);
   let hasVerifier = 1;
@@ -21,6 +23,7 @@ def ACIR_TypeAliasOp : ACIR_Op<"type_alias", [Symbol]> {
 }
 
 def ACIR_ConstantOp : ACIR_Op<"constant", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare one source-owned compile-time constant";
   let arguments = (ins StrAttr:$sym_name, DictionaryAttr:$type,
       DictionaryAttr:$value);
@@ -196,6 +199,7 @@ def ACIR_BitsResizeOp : ACIR_Op<"bits.resize", [Pure]> {
 }
 
 def ACIR_ModuleImportOp : ACIR_Op<"module.import", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare a source-owned hardware module or standard leaf";
   let description = [{
     In a transactional version-2 package this is an explicit unlinked resource
@@ -325,7 +329,7 @@ def ACIR_ModuleOp : ACIR_Op<"module", [
   let regions = (region AnyRegion:$body);
   let hasVerifier = 1;
   let hasRegionVerifier = 1;
-  let extraClassDeclaration = [{
+  let extraClassDeclaration = SymbolCompatMethods.declaration # [{
     ::mlir::StringAttr getOwnerSymName() { return getSymNameAttr(); }
   }];
 
@@ -579,6 +583,7 @@ def ACIR_ValueMergeOp : ACIR_Op<"value.merge", [Pure,
 }
 
 def ACIR_EnumOp : ACIR_Op<"enum", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare a nominal enum with ordered physical member codes";
   let description = [{
     Width is a positive closed mathematical integer. Each ordered member is
@@ -616,6 +621,7 @@ def ACIR_EnumFromBitsOp : ACIR_Op<"enum.from_bits", [Pure]> {
 }
 
 def ACIR_StructOp : ACIR_Op<"struct", [Symbol]> {
+  let extraClassDeclaration = SymbolCompatMethods.declaration;
   let summary = "Declare the ordered fields of a packed hardware struct";
   let description = [{
     Each fields entry contains name: StringAttr and type: TypeAttr. Names

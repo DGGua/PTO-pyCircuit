@@ -114,7 +114,7 @@ FailureOr<Type> detail::resolveSourceBranchResultType(
       auto attr = [&](Attribute a) {
         bool substituted = entry.substituted;
         if (entry.expressionTree) {
-          auto tree = cast<DictionaryAttr>(entry.node.get<Attribute>());
+          auto tree = cast<DictionaryAttr>(cast<Attribute>(entry.node));
           if (a == tree.get("origin") || a == tree.get("location"))
             substituted = false;
         }
@@ -171,7 +171,7 @@ FailureOr<Type> detail::resolveSourceBranchResultType(
         } else a.walkImmediateSubElements(attr, type);
       } else {
         if (failed(pay(1))) return failure();
-        Type current = entry.node.get<Type>();
+        Type current = cast<Type>(entry.node);
         if (auto table = dyn_cast<TableType>(current)) {
           shapeSlots = add(shapeSlots, table.getShape().size());
           shapeArrays = add(shapeArrays, 1);
