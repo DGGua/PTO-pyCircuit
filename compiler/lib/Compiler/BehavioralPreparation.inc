@@ -51,7 +51,11 @@ FailureOr<std::string> BehavioralEmitter::wholeStruct(
   auto create = value.getDefiningOp<ac::StructCreateOp>();
   if (!create)
     return failure();
-  // A StructCreate rebuilds from whole operands and single leaves.
+  // A StructCreate of constants is one literal, exactly as its leaves were.
+  auto image = constantImage(create, definition);
+  if (succeeded(image))
+    return std::move(*image);
+  // Otherwise a StructCreate rebuilds from whole operands and single leaves.
   SmallVector<std::string> fields;
   for (Value operand : create.getOperands()) {
     auto operandLeaves = definition.valueWires.find(operand);
@@ -85,6 +89,57 @@ ArrayRef<unsigned> BehavioralEmitter::preparationDependencies(
   if (packed.empty() || node < firstCall)
     return definition.dependencies(node);
   return packed[node - firstCall];
+}
+
+FailureOr<std::string> BehavioralEmitter::constantImage(
+    ac::StructCreateOp create, const gfir::StructuredDefinition &definition) {
+  auto width = analysis.getPackedWidth(create.getType(), {}, create);
+  auto leaves = definition.valueWires.find(create.getResult());
+  if (failed(width) || *width > std::numeric_limits<unsigned>::max() ||
+      leaves == definition.valueWires.end())
+    return failure();
+  Literal image{llvm::APInt(*width, 0), llvm::APInt(*width, 0),
+                llvm::APInt(*width, 0)};
+  for (unsigned leaf : leaves->second) {
+    const auto &wire = definition.wires[leaf];
+    Literal field{llvm::APInt(wire.width, 0), llvm::APInt(wire.width, 0),
+                  llvm::APInt(wire.width, 0)};
+    // A Struct construction or projection forwards one leaf unchanged.
+    unsigned source = leaf;
+    for (;;) {
+      const auto &current = definition.wires[source];
+      auto *op = current.endpoint.value.getDefiningOp();
+      if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
+        auto pattern = literal(constant.getPattern());
+        field.value = pattern.value.zextOrTrunc(wire.width);
+        field.known = pattern.known.zextOrTrunc(wire.width);
+        field.z = pattern.z.zextOrTrunc(wire.width);
+        break;
+      }
+      if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
+        auto number = integer(constant.getValue(), analysis, op);
+        if (failed(number))
+          return failure();
+        field.value = number->zextOrTrunc(wire.width);
+        field.known.setAllBits();
+        break;
+      }
+      if (isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp>(op) &&
+          current.dependencies.size() == 1) {
+        source = current.dependencies.front();
+        continue;
+      }
+      return failure();
+    }
+    image.value.insertBits(field.value, wire.low);
+    image.known.insertBits(field.known, wire.low);
+    image.z.insertBits(field.z, wire.low);
+  }
+  std::string type = carrier(*width);
+  if (image.known.isAllOnes() && image.z.isZero())
+    return type + "::known(" + bitWords(image.value) + ")";
+  return type + "::fromMasks(" + bitWords(image.value) + ", " +
+         bitWords(image.known) + ", " + bitWords(image.z) + ")";
 }
 
 FailureOr<SmallVector<GroupField>> BehavioralEmitter::planGroupFields(

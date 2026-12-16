@@ -1,5 +1,6 @@
 // A Struct reaches child preparations whole: from a FIFO view, from a
-// child's whole output, and through a StructCreate around either of them.
+// child's whole output, through a StructCreate around either of them, and
+// as one literal when a StructCreate holds only constants.
 #loc = {path = "packed.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
 #origin = {site = {definition = @Packed, ast_path = []}, expansion = []}
 #w1 = #ac.static_expr<{kind = "literal", location = #loc, origin = #origin, value = {kind = "integer", value = #ac.math_int<1>}}>
@@ -80,9 +81,9 @@ module attributes {gfir.contract = 1 : i64} {
     gfir.yield %out : !Item
   }
 
-  gfir.module @Packed(%offer: !bit, %data: !byte, %tag: !byte, %take: !bit) -> (!byte, !byte, !byte, !byte, !byte)
+  gfir.module @Packed(%offer: !bit, %data: !byte, %tag: !byte, %take: !bit) -> (!byte, !byte, !byte, !byte, !byte, !byte, !byte)
       attributes {source_owner = {package = "", path = "packed.py"}, input_names = ["offer", "data", "tag", "take"],
-                  output_names = ["queued", "sourced", "gated", "gated_source", "offered"], domains = ["default"]} {
+                  output_names = ["queued", "sourced", "gated", "gated_source", "offered", "tied", "hazy"], domains = ["default"]} {
     gfir.instance @queue of @Fifo
     %item = ac.struct.create(%data, %tag) : (!byte, !byte) -> !Item
     %ready = gfir.call @queue["raw_in"](%offer, %item) : (!bit, !Item) -> !bit
@@ -103,7 +104,16 @@ module attributes {gfir.contract = 1 : i64} {
     %sent = gfir.call @offer(%offer, %data, %tag) : (!bit, !byte, !byte) -> (!Item)
     gfir.instance @tap_offer of @Tap
     %offered = gfir.call @tap_offer(%sent) : (!Item) -> (!byte)
-    gfir.yield %queued, %sourced, %gated, %gated_source, %offered : !byte, !byte, !byte, !byte, !byte
+    %tied_data = "ac.bits.constant4"() {pattern = "00110011"} : () -> !byte
+    %tied_tag = "ac.bits.constant4"() {pattern = "00100010"} : () -> !byte
+    %tied_item = ac.struct.create(%tied_data, %tied_tag) : (!byte, !byte) -> !Item
+    gfir.instance @tap_tied of @Tap
+    %tied = gfir.call @tap_tied(%tied_item) : (!Item) -> (!byte)
+    %hazy_data = "ac.bits.constant4"() {pattern = "xxxxxxxx"} : () -> !byte
+    %hazy_item = ac.struct.create(%hazy_data, %tied_tag) : (!byte, !byte) -> !Item
+    gfir.instance @tap_hazy of @Tap
+    %hazy = gfir.call @tap_hazy(%hazy_item) : (!Item) -> (!byte)
+    gfir.yield %queued, %sourced, %gated, %gated_source, %offered, %tied, %hazy : !byte, !byte, !byte, !byte, !byte, !byte, !byte
   }
   gfir.root @Packed kind "module" {
     domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]

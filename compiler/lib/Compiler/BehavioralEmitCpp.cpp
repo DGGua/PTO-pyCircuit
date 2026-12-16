@@ -216,20 +216,32 @@ std::string bitWords(const llvm::APInt &plane) {
          join(words, ", ") + "}";
 }
 
-std::string constant4(StringRef pattern) {
+// The three planes of a four-state literal.
+struct Literal {
+  llvm::APInt value, known, z;
+};
+
+Literal literal(StringRef pattern) {
   unsigned width = pattern.size();
-  llvm::APInt value(width, 0), known(width, 0), z(width, 0);
+  Literal result{llvm::APInt(width, 0), llvm::APInt(width, 0),
+                  llvm::APInt(width, 0)};
   for (auto [index, symbol] : llvm::enumerate(pattern)) {
     unsigned bit = width - 1 - index;
     if (symbol == '0' || symbol == '1')
-      known.setBit(bit);
+      result.known.setBit(bit);
     if (symbol == '1')
-      value.setBit(bit);
+      result.value.setBit(bit);
     if (symbol == 'z')
-      z.setBit(bit);
+      result.z.setBit(bit);
   }
-  return carrier(width) + "::fromMasks(" + bitWords(value) + ", " +
-         bitWords(known) + ", " + bitWords(z) + ")";
+  return result;
+}
+
+std::string constant4(StringRef pattern) {
+  auto image = literal(pattern);
+  return carrier(pattern.size()) + "::fromMasks(" + bitWords(image.value) +
+                 ", " + bitWords(image.known) + ", " + bitWords(image.z) +
+                 ")";
 }
 
 FailureOr<llvm::APSInt> integer(Attribute expression,
@@ -891,6 +903,8 @@ private:
       Value value, const gfir::StructuredDefinition &definition,
       StringRef instancePrefix, SmallVectorImpl<unsigned> &named,
       SmallVectorImpl<unsigned> &reads);
+  FailureOr<std::string> constantImage(
+      ac::StructCreateOp create, const gfir::StructuredDefinition &definition);
   // One caller's parameters for a packed group.
   struct GroupInput {
     SmallVector<PreparationArgument> fields;

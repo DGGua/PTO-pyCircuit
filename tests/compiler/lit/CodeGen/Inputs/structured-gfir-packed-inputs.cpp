@@ -54,6 +54,9 @@ int main(int argc, char **argv) {
     require(isByte(root.gated, gated), "queued frame");
     require(isByte(root.gated_source, gatedSource), "framed child output");
     require(isByte(root.offered, offered), "gated whole output");
+    // A StructCreate of constants arrives as one literal of the same value.
+    require(isByte(root.tied, 0x11), "constant whole input");
+    require(isByte(root.hazy, -1), "unknown constant whole input");
   };
   edge(true, byte(0x5a), byte(0x0f), false);
   check(0x00, 0x00, 0x00, 0x00, 0x55);
