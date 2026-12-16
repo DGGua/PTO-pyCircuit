@@ -178,6 +178,8 @@ LogicalResult BehavioralEmitter::emitAdaptiveBatch(
     const AdaptiveBatch &batch, StringRef instancePrefix,
     const llvm::BitVector &declared) {
   emittedAdaptiveBatch = true;
+  emittedBatch = true;
+  emittedParallel = true;
   // The serial arm keeps the per-field calls, each right after the leaves
   // it reads. Whole inputs are read into locals only on the parallel arm,
   // on this thread before the batch, so a task captures nothing but those

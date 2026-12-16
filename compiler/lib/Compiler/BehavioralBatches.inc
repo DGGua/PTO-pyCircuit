@@ -443,6 +443,7 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     const PreparationBatch &batch, unsigned ordinal,
     const llvm::BitVector &declared) {
   const auto id = std::to_string(ordinal);
+  emittedBatch = true;
   SmallVector<std::string> flags{"pyc_dispatch_" + id};
   SmallVector<std::string> conditions{flags.front()};
   if (batch.edgeDomains) {

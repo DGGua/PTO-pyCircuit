@@ -754,6 +754,8 @@ LogicalResult BehavioralEmitter::emitWires(
   const SmallVector<AdaptiveBatch> *adaptivePlan = nullptr;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
+  }
+  if (preparingModule && !serialBody) {
     const auto level = parallelLevels.find(*preparingModule);
     if (parallelDepth != 0 && level != parallelLevels.end() &&
         level->second < parallelDepth) {
@@ -923,7 +925,7 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     emitted.set(index);
   }
-  if (preparingModule)
+  if (preparingModule && !serialBody)
     preparationBatches[*preparingModule] = std::move(parallel.batches);
   return success();
 }

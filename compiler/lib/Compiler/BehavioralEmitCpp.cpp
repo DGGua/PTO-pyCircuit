@@ -1124,6 +1124,11 @@ private:
   unsigned parallelDepth = 0;
   unsigned nextAdaptiveBatch = 0;
   bool emittedAdaptiveBatch = false;
+  // Set while a body is emitted without batches, for the serial path. The
+  // other two tell whether a body's parallel pass formed any batch.
+  bool serialBody = false;
+  bool emittedBatch = false;
+  bool emittedParallel = false;
   SmallVector<uint64_t> groupWorkRemaining;
   llvm::DenseMap<Operation *, RecordStateLayout> recordLayouts;
   llvm::DenseMap<Value, RecordCaptureLayout> recordCaptures;
@@ -1633,8 +1638,41 @@ LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
     preparationSignature(prepare, definition, tableWireTypes, wholeInput(definition),
                          moduleName(index) + "::");
     prepare << " {\n";
-    if (failed(emitTemporalWork(prepare, index)))
-      return failure();
+    if (definition.clockedCalls.size() < 2) {
+      if (failed(emitTemporalWork(prepare, index)))
+        return failure();
+    } else {
+      // The caller streams this body once per Work and is instruction-cache
+      // bound, so the code that dispatches batches lives in a function of
+      // its own, entered before any local exists. The serial body keeps
+      // every call on its per-field path.
+      std::string text;
+      llvm::raw_string_ostream parallel(text);
+      emittedBatch = false;
+      emittedParallel = false;
+      if (failed(emitTemporalWork(parallel, index)))
+        return failure();
+      parallel.flush();
+      if (emittedBatch) {
+        std::string dispatch =
+            preparationBatches[index].empty() ? "" : "pyc_executor";
+        if (emittedParallel)
+          dispatch += dispatch.empty() ? "!pyc_bpar::serial()"
+                                       : " || !pyc_bpar::serial()";
+        prepare << "    if (" << dispatch << ") {\n"
+                   "      [&]() __attribute__((noinline)) {\n";
+        for (StringRef line : llvm::split(text, '\n'))
+          if (!line.empty())
+            prepare << "  " << line << "\n";
+        prepare << "      }();\n      return;\n    }\n";
+        serialBody = true;
+        if (failed(emitTemporalWork(prepare, index)))
+          return failure();
+        serialBody = false;
+      } else {
+        prepare << text;
+      }
+    }
     prepare << "}\n";
     if (failed(emitLifecycle(out, definition, moduleName(index),
                              memoizedRules.test(index), header)))
