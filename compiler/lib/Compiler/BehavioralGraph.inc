@@ -690,6 +690,9 @@ LogicalResult BehavioralEmitter::emitWires(
     const llvm::DenseMap<unsigned, std::string> *windowReads) {
   const bool useWindow = !windowReads && hasFifoReplay(definition);
   llvm::DenseMap<unsigned, unsigned> packedLookups;
+  auto dependencies = [&](unsigned node) {
+    return preparationDependencies(definition, node);
+  };
   auto needed = wireClosure(definition, outputs, [&](unsigned index, unsigned input) {
     if (index >= definition.wires.size() || input >= definition.wires.size() ||
         !isa<ac::TableType>(definition.wires[input].type))
@@ -705,7 +708,7 @@ LogicalResult BehavioralEmitter::emitWires(
       return true;
     }
     return false;
-  });
+  }, dependencies);
   auto ruleCaptures = preparingModule && !groupSelects
                           ? scheduleRuleCaptures(definition, outputs, needed)
                           : RuleCaptureSchedule{};

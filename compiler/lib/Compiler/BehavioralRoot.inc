@@ -712,11 +712,13 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const auto &wide = wholeOutputs[program.rootIndex];
   llvm::SmallDenseSet<unsigned> declaredInputs;
   const auto *whole = wholeInput(definition);
+  const auto &groups = packedGroups[program.rootIndex];
   for (auto [index, output] : llvm::enumerate(definition.outputs))
     if (!preparesOutput(program.rootIndex, index) && !wide.contains(output.port.port))
       declaredInputs.insert(output.inputs.begin(), output.inputs.end());
-  if (!whole)
-    declaredInputs.insert(definition.preparationInputs.begin(), definition.preparationInputs.end());
+  for (auto [position, input] : llvm::enumerate(definition.preparationInputs))
+    if (!whole && !groupAt(groups, position))
+      declaredInputs.insert(input);
 
   for (auto [index, wire] : llvm::enumerate(definition.wires)) {
     if (!isa<BlockArgument>(wire.endpoint.value) ||
@@ -728,7 +730,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
            << " = " << graphLeaf(wire, inputs[arg]) << ";\n";
   }
   if (isClocked(definition)) {
-    work << "    pyc_body.prepare(";
+    work << "    pyc_body." << preparationEntry(program.rootIndex) << "(";
     bool comma = !definition.explicitDomains;
     if (comma)
       work << clock << ", pyc_reset";
@@ -738,11 +740,19 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       work << value;
       comma = true;
     };
-    if (whole)
+    if (whole) {
       inputArgument(inputs[whole->argument.getArgNumber()]);
-    else
-      for (unsigned input : definition.preparationInputs)
-        inputArgument(wireName(input));
+    } else {
+      // The root body holds each input port whole.
+      for (auto [position, input] :
+           llvm::enumerate(definition.preparationInputs)) {
+        const PackedGroup *group = groupAt(groups, position);
+        if (!group)
+          inputArgument(wireName(input));
+        else if (position == group->first)
+          inputArgument(pack(inputs[group->argument.getArgNumber()]));
+      }
+    }
     for (const auto &input : definition.inputAvailability)
       inputArgument(levelName.str() + "(true)");
     if (hasIncomingWrites(definition))

@@ -382,7 +382,8 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
         independent &= !isa<ac::TableType>(wire.type);
         coordinatorWords += wire.width <= 64 ? 2 * 3 : 2;
       }
-      SmallVector<unsigned> dependencies(call.dependencies);
+      SmallVector<unsigned> dependencies(
+          preparationDependencies(definition, node));
       auto operation = call.operation;
       for (const auto &input : child.inputAvailability) {
         coordinatorWords += 2 * 3;
@@ -485,22 +486,32 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     const auto &call = definition.clockedCalls[index];
-    const auto &child = program.definitions[call.definition];
     auto member = instanceName(call.receiver);
     auto args = clockedArguments(definition, index, {});
     if (failed(member) || failed(args))
       return failure();
     auto task = "pyc_task_" + std::to_string(index);
-    out << "      auto " << task << " = [this";
     SmallVector<std::string> frozen;
-    for (auto [position, expression] : llvm::enumerate(*args)) {
-      bool borrow = position >= 2 && position - 2 < child.preparationInputs.size() &&
-                    child.wires[child.preparationInputs[position - 2]].width > 64;
+    for (auto [position, argument] : llvm::enumerate(*args)) {
       auto name = "pyc_arg_" + std::to_string(position);
-      out << ", " << (borrow ? "&" : "") << name << " = " << expression;
-      frozen.push_back(std::move(name));
+      std::string expression = argument.value;
+      // A whole input is a temporary; a borrowed capture needs a local.
+      if (argument.whole) {
+        expression = "pyc_whole_" + std::to_string(index) + "_" +
+                     std::to_string(position);
+        out << "      const auto " << expression << " = " << argument.value
+            << ";\n";
+      }
+      auto borrow = argument.width > 64 ? "&" : "";
+      frozen.push_back(borrow + name + " = " + expression);
     }
-    out << "] { " << *member << ".prepare(" << join(frozen, ", ") << "); };\n";
+    out << "      auto " << task << " = [this, " << join(frozen, ", ") << "] { "
+        << *member << "." << preparationEntry(call.definition) << "(";
+    llvm::interleaveComma(llvm::seq<unsigned>(0, args->size()), out,
+                          [&](unsigned position) {
+                            out << "pyc_arg_" << position;
+                          });
+    out << "); };\n";
   }
   out << "      const gfsim::WorkItem pyc_tasks[] = {";
   llvm::interleaveComma(batch.calls, out, [&](unsigned node) {

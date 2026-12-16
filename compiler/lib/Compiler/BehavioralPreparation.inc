@@ -1,47 +1,286 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+// Packed image of a Struct actual that a child preparation input receives
+// whole, or failure when the caller must keep reading it leaf by leaf.
+// Leaves the image still reads by name land in `named`; wires its whole
+// sources depend on land in `reads`.
+FailureOr<std::string> BehavioralEmitter::wholeStruct(
+    Value value, const gfir::StructuredDefinition &definition,
+    StringRef instancePrefix, SmallVectorImpl<unsigned> &named,
+    SmallVectorImpl<unsigned> &reads) {
+  auto leaves = definition.valueWires.find(value);
+  if (leaves == definition.valueWires.end())
+    return failure();
+  const auto &first = definition.wires[leaves->second.front()];
+  // One source must supply every leaf of the Struct.
+  auto sameFifo = [&] {
+    return llvm::all_of(leaves->second, [&](unsigned leaf) {
+      return definition.wires[leaf].fifoQuery == first.fifoQuery;
+    });
+  };
+  auto sameCall = [&] {
+    return llvm::all_of(leaves->second, [&](unsigned leaf) {
+      const auto &call = definition.wires[leaf].call;
+      return call && call->receiver == first.call->receiver &&
+             call->definition == first.call->definition;
+    });
+  };
+  const bool data = first.fifoQuery &&
+                    first.fifoQuery->second == gfir::StructuredFifoQuery::Data;
+  if (data && sameFifo()) {
+    const auto &fifo = definition.clocked->fifos[first.fifoQuery->first];
+    auto name = instanceName(fifo.instance);
+    if (failed(name))
+      return failure();
+    return pack(instancePrefix.str() + *name + ".data()");
+  }
+  if (first.call && sameCall()) {
+    unsigned port = cast<OpResult>(value).getResultNumber();
+    const auto &wide = wholeOutputs[first.call->definition];
+    auto callee = program.definitions[first.call->definition].module;
+    auto name = instanceName(first.call->receiver);
+    if (failed(name) || !wide.contains(port) ||
+        callee.getFunctionType().getResult(port) != value.getType())
+      return failure();
+    // The whole getter needs the preparation its leaf getters needed.
+    for (unsigned leaf : leaves->second)
+      reads.append(definition.wires[leaf].dependencies);
+    return pack(instancePrefix.str() + *name + "." +
+                wholeOutputName(port) + "()");
+  }
+  auto create = value.getDefiningOp<ac::StructCreateOp>();
+  if (!create)
+    return failure();
+  // A StructCreate rebuilds from whole operands and single leaves.
+  SmallVector<std::string> fields;
+  for (Value operand : create.getOperands()) {
+    auto operandLeaves = definition.valueWires.find(operand);
+    SmallVector<unsigned> operandNamed, operandReads;
+    auto whole = wholeStruct(operand, definition, instancePrefix, operandNamed,
+                             operandReads);
+    if (succeeded(whole)) {
+      named.append(operandNamed);
+      reads.append(operandReads);
+      fields.push_back(std::move(*whole));
+      continue;
+    }
+    // A single leaf passes as itself.
+    if (operandLeaves == definition.valueWires.end() ||
+        operandLeaves->second.size() != 1)
+      return failure();
+    unsigned leaf = operandLeaves->second.front();
+    if (isa<ac::TableType>(definition.wires[leaf].type))
+      return failure();
+    named.push_back(leaf);
+    fields.push_back(wireName(leaf));
+  }
+  return concatenate(fields);
+}
+
+ArrayRef<unsigned> BehavioralEmitter::preparationDependencies(
+    const gfir::StructuredDefinition &definition, unsigned node) const {
+  const auto &packed =
+      callDependencies[&definition - program.definitions.data()];
+  const unsigned firstCall = definition.firstClockedCallNode();
+  if (packed.empty() || node < firstCall)
+    return definition.dependencies(node);
+  return packed[node - firstCall];
+}
+
+void BehavioralEmitter::planPackedInputs() {
+  packedGroups.resize(program.definitions.size());
+  callDependencies.resize(program.definitions.size());
+  for (auto [index, definition] : llvm::enumerate(program.definitions)) {
+    if (!isClocked(definition) || wholeInput(definition))
+      continue;
+    const auto &inputs = definition.preparationInputs;
+    SmallVector<PackedGroup> candidates;
+    for (unsigned first = 0; first < inputs.size();) {
+      Value value = definition.wires[inputs[first]].endpoint.value;
+      auto argument = dyn_cast<BlockArgument>(value);
+      unsigned last = first;
+      // Only a Struct input packs; a Table leaf stays a plain parameter.
+      auto plain = [&](unsigned at) {
+        return definition.wires[inputs[at]].endpoint.value != value ||
+               isa<ac::TableType>(definition.wires[inputs[at]].type);
+      };
+      const bool packable =
+          argument && isa<ac::StructType>(argument.getType()) && !plain(first);
+      if (packable)
+        while (last < inputs.size() && !plain(last))
+          ++last;
+      if (packable && last - first >= 2) {
+        auto width =
+            analysis.getPackedWidth(argument.getType(), {}, definition.module);
+        if (succeeded(width) && *width <= std::numeric_limits<unsigned>::max())
+          candidates.push_back(
+              {argument, first, last - first, unsigned(*width)});
+      }
+      first = std::max(last, first + 1);
+    }
+    if (candidates.empty())
+      continue;
+    struct SiteInput {
+      // Caller leaves of the group members.
+      SmallVector<unsigned> leaves, named, reads;
+      bool whole = false;
+    };
+    const unsigned count = candidates.size();
+    SmallVector<SmallVector<SiteInput>> sites(program.definitions.size());
+    // A group stays packed only where every caller passes it whole. The
+    // root body holds its input ports whole and has no other caller.
+    SmallVector<bool> whole(count, true);
+    for (auto [callerIndex, caller] : llvm::enumerate(program.definitions))
+      for (auto [call, clocked] : llvm::enumerate(caller.clockedCalls)) {
+        if (clocked.definition != index)
+          continue;
+        auto &site = sites[callerIndex];
+        if (site.empty())
+          site.resize(caller.clockedCalls.size() * count);
+        for (auto [ordinal, group] : llvm::enumerate(candidates)) {
+          auto operation = clocked.operation;
+          auto actual = operation.getInputs()[group.argument.getArgNumber()];
+          const auto &leaves = caller.valueWires.find(actual)->second;
+          auto &input = site[call * count + ordinal];
+          for (unsigned member = 0; member < group.count; ++member) {
+            unsigned at = definition.preparationInputs[group.first + member];
+            const auto &endpoint = definition.wires[at].endpoint;
+            auto found = llvm::find_if(leaves, [&](unsigned wire) {
+              return caller.wires[wire].endpoint.path == endpoint.path;
+            });
+            if (found != leaves.end())
+              input.leaves.push_back(*found);
+          }
+          auto packed =
+              wholeStruct(actual, caller, {}, input.named, input.reads);
+          input.whole = input.leaves.size() == group.count && succeeded(packed);
+          whole[ordinal] &= input.whole;
+        }
+      }
+    for (auto [ordinal, group] : llvm::enumerate(candidates))
+      if (whole[ordinal])
+        packedGroups[index].push_back(group);
+    if (packedGroups[index].empty())
+      continue;
+    for (auto [callerIndex, caller] : llvm::enumerate(program.definitions)) {
+      if (sites[callerIndex].empty())
+        continue;
+      auto &dependencies = callDependencies[callerIndex];
+      if (dependencies.empty())
+        for (const auto &clocked : caller.clockedCalls)
+          dependencies.emplace_back(clocked.dependencies.begin(),
+                                    clocked.dependencies.end());
+      for (auto [call, clocked] : llvm::enumerate(caller.clockedCalls)) {
+        if (clocked.definition != index)
+          continue;
+        auto &edges = dependencies[call];
+        for (auto [ordinal, group] : llvm::enumerate(candidates)) {
+          if (!whole[ordinal])
+            continue;
+          const auto &input = sites[callerIndex][call * count + ordinal];
+          for (unsigned leaf : input.leaves)
+            llvm::erase_if(edges,
+                           [leaf](unsigned edge) { return edge == leaf; });
+          edges.append(input.named);
+          edges.append(input.reads);
+        }
+      }
+    }
+  }
+}
+
+LogicalResult BehavioralEmitter::declarePackedPreparation(
+    raw_ostream &out, const gfir::StructuredDefinition &definition,
+    unsigned index) {
+  const auto &groups = packedGroups[index];
+  out << "  ";
+  preparationSignature(out, definition, tableWireTypes, nullptr, {}, groups,
+                       "preparePacked");
+  out << " {\n    prepare(";
+  bool comma = !definition.explicitDomains;
+  if (comma)
+    out << "pyc_clock, pyc_reset";
+  auto argument = [&](const std::string &value) {
+    if (comma)
+      out << ", ";
+    out << value;
+    comma = true;
+  };
+  for (auto [position, input] :
+       llvm::enumerate(definition.preparationInputs)) {
+    const auto &wire = definition.wires[input];
+    const PackedGroup *group = groupAt(groups, position);
+    if (!group) {
+      argument(wireName(input));
+      continue;
+    }
+    argument("pyc_behavior::slice<" + std::to_string(wire.width) + ">(" +
+             packedInputName(*group) + ", " + std::to_string(wire.low) + ")");
+  }
+  for (auto [ordinal, input] : llvm::enumerate(definition.inputAvailability))
+    argument(inputAvailabilityName(input, ordinal));
+  if (hasIncomingWrites(definition))
+    argument("pyc_incoming");
+  if (hasObservations(definition)) {
+    argument("pyc_sink");
+    argument("pyc_observation_base");
+  }
+  out << ");\n  }\n";
+  return success();
+}
+
 LogicalResult BehavioralEmitter::emitClockedCall(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     unsigned index, StringRef instancePrefix, StringRef indent,
     bool breakAfter) {
-  auto member = instanceName(definition.clockedCalls[index].receiver);
+  const auto &call = definition.clockedCalls[index];
+  auto member = instanceName(call.receiver);
   auto args = clockedArguments(definition, index, instancePrefix);
   if (failed(member) || failed(args))
     return failure();
-  out << indent << instancePrefix << *member << ".prepare(" << join(*args, ", ")
-      << ");";
+  out << indent << instancePrefix << *member << "."
+      << preparationEntry(call.definition) << "(";
+  llvm::interleaveComma(*args, out, [&](const PreparationArgument &arg) {
+    out << arg.value;
+  });
+  out << ");";
   if (breakAfter)
     out << " break;";
   out << "\n";
   return success();
 }
 
-FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
+FailureOr<SmallVector<PreparationArgument>> BehavioralEmitter::clockedArguments(
     const gfir::StructuredDefinition &definition, unsigned index, StringRef instancePrefix) {
   const auto &call = definition.clockedCalls[index];
   const auto &child = program.definitions[call.definition];
   auto operation = call.operation;
-  SmallVector<std::string> args;
+  SmallVector<PreparationArgument> args;
+  auto push = [&](std::string value, unsigned width = 0, bool whole = false) {
+    args.push_back({std::move(value), width, whole});
+  };
   if (call.domainInputs) {
     auto entry = program.root;
     auto policy = entry.getExecutionPolicyAttr();
     bool ifOne = policy && policy.getAs<StringAttr>("reset").getValue() == "if_one";
-    args.push_back("pyc_behavior::Level::fromPacked(" +
-                   wireName(call.domainInputs->first) + ")");
-    args.push_back("gfsim::interpretReset(pyc_behavior::Level::fromPacked(" +
-                   wireName(call.domainInputs->second) + "), gfsim::ResetSemantics::" +
-                   (ifOne ? "IfOne" : "Strict") + ")");
+    push("pyc_behavior::Level::fromPacked(" +
+         wireName(call.domainInputs->first) + ")");
+    push("gfsim::interpretReset(pyc_behavior::Level::fromPacked(" +
+         wireName(call.domainInputs->second) + "), gfsim::ResetSemantics::" +
+         (ifOne ? "IfOne" : "Strict") + ")");
   } else {
-    args.append({"pyc_clock", "pyc_reset"});
+    push("pyc_clock");
+    push("pyc_reset");
   }
   if (const auto *whole = wholeInput(child)) {
     auto actual = operation.getInputs()[whole->argument.getArgNumber()];
     auto input = graphWire(actual, definition, operation);
     if (failed(input))
       return failure();
-    args.push_back(std::move(*input));
+    push(std::move(*input));
   } else {
-    for (unsigned input : child.preparationInputs) {
+    const auto &groups = packedGroups[call.definition];
+    for (auto [position, input] : llvm::enumerate(child.preparationInputs)) {
       const auto &endpoint = child.wires[input].endpoint;
       unsigned argument = cast<BlockArgument>(endpoint.value).getArgNumber();
       auto actual = operation.getInputs()[argument];
@@ -51,7 +290,17 @@ FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
       });
       if (leaf == leaves.end())
         return operation.emitOpError("clocked child preparation input is unresolved");
-      args.push_back(wireName(*leaf));
+      const PackedGroup *group = groupAt(groups, position);
+      if (!group) {
+        push(wireName(*leaf), child.wires[input].width);
+      } else if (position == group->first) {
+        SmallVector<unsigned> named, reads;
+        auto whole =
+            wholeStruct(actual, definition, instancePrefix, named, reads);
+        if (failed(whole))
+          return operation.emitOpError("packed preparation input is not whole");
+        push(std::move(*whole), group->width, true);
+      }
     }
   }
   for (const auto &input : child.inputAvailability) {
@@ -66,9 +315,9 @@ FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
     auto available = availabilityExpression(definition, sources, instancePrefix);
     if (failed(available))
       return failure();
-    args.push_back(definition.fourStateAvailability
-                       ? std::move(*available)
-                       : levelName.str() + "(" + *available + ")");
+    push(definition.fourStateAvailability
+             ? std::move(*available)
+             : levelName.str() + "(" + *available + ")");
   }
   if (hasIncomingWrites(child)) {
     SmallVector<std::string> candidates;
@@ -92,7 +341,7 @@ FailureOr<SmallVector<std::string>> BehavioralEmitter::clockedArguments(
       candidates.push_back(parent == definition.incomingStates.end() ? "nullptr" :
           "pyc_incoming." + incomingCandidateName(parent - definition.incomingStates.begin()));
     }
-    args.push_back("{" + join(candidates, ", ") + "}");
+    push("{" + join(candidates, ", ") + "}");
   }
   return args;
 }

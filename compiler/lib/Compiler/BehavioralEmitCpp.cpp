@@ -297,15 +297,19 @@ void signature(raw_ostream &out, const gfir::StructuredDefinition &definition,
   out << ") const";
 }
 
-llvm::BitVector wireClosure(const gfir::StructuredDefinition &definition,
-                            ArrayRef<unsigned> outputs,
-                            llvm::function_ref<bool(unsigned, unsigned)> skip = {}) {
+// Transitive dependencies of `outputs`. `skip` drops an edge; `dependencies`
+// replaces the per-node dependency list.
+llvm::BitVector wireClosure(
+    const gfir::StructuredDefinition &definition, ArrayRef<unsigned> outputs,
+    llvm::function_ref<bool(unsigned, unsigned)> skip = {},
+    llvm::function_ref<ArrayRef<unsigned>(unsigned)> dependencies = {}) {
   llvm::BitVector needed(definition.order.size());
   for (unsigned output : outputs)
     needed.set(output);
   for (unsigned index : llvm::reverse(definition.order))
     if (needed.test(index))
-      for (unsigned input : definition.dependencies(index))
+      for (unsigned input : dependencies ? dependencies(index)
+                                    : definition.dependencies(index))
         if (!skip || !skip(index, input))
           needed.set(input);
   return needed;
@@ -687,12 +691,45 @@ void groupSignature(raw_ostream &out, const gfir::StructuredDefinition &definiti
   out << ") const";
 }
 
+// A run of consecutive preparation leaves of one Struct input that callers
+// pass as a single packed value.
+struct PackedGroup {
+  BlockArgument argument;
+  // First position and length in preparationInputs.
+  unsigned first;
+  unsigned count;
+  unsigned width;
+};
+
+const PackedGroup *groupAt(ArrayRef<PackedGroup> groups, unsigned position) {
+  auto found = llvm::find_if(groups, [&](const PackedGroup &group) {
+    return position >= group.first && position < group.first + group.count;
+  });
+  return found == groups.end() ? nullptr : found;
+}
+
+std::string packedInputName(const PackedGroup &group) {
+  return "pyc_arg_" + std::to_string(group.argument.getArgNumber());
+}
+
+// One parameter of a child preparation entry at a call site.
+struct PreparationArgument {
+  // Expression passed at a direct call.
+  std::string value;
+  // Packed bit width of a preparation input; other parameters are zero.
+  unsigned width = 0;
+  // The value is a whole Struct input.
+  bool whole = false;
+};
+
 void preparationSignature(raw_ostream &out,
                           const gfir::StructuredDefinition &definition,
                           const TableWireTypes &tables,
                           const WholeInput *whole,
-                          StringRef owner = {}) {
-  out << "void " << owner << "prepare(";
+                          StringRef owner = {},
+                          ArrayRef<PackedGroup> groups = {},
+                          StringRef name = "prepare") {
+  out << "void " << owner << name << "(";
   bool comma = !definition.explicitDomains;
   if (comma)
     out << "const pyc_behavior::Level &pyc_clock, "
@@ -703,11 +740,20 @@ void preparationSignature(raw_ostream &out,
     out << "const " << type << " &" << name;
     comma = true;
   };
-  if (whole)
+  if (whole) {
     parameter(whole->type, wholeInputName);
-  else
-    for (unsigned input : definition.preparationInputs)
-      parameter(graphType(definition.wires[input], tables), wireName(input));
+  } else {
+    for (auto [position, input] :
+         llvm::enumerate(definition.preparationInputs)) {
+      const PackedGroup *group = groupAt(groups, position);
+      if (group && position != group->first)
+        continue;
+      if (group)
+        parameter(carrier(group->width), packedInputName(*group));
+      else
+        parameter(graphType(definition.wires[input], tables), wireName(input));
+    }
+  }
   for (auto [ordinal, input] : llvm::enumerate(definition.inputAvailability))
     parameter("pyc_behavior::Level", inputAvailabilityName(input, ordinal));
   if (hasIncomingWrites(definition))
@@ -816,6 +862,19 @@ private:
   LogicalResult planWholeOutputs();
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
+  FailureOr<std::string> wholeStruct(
+      Value value, const gfir::StructuredDefinition &definition,
+      StringRef instancePrefix, SmallVectorImpl<unsigned> &named,
+      SmallVectorImpl<unsigned> &reads);
+  void planPackedInputs();
+  LogicalResult declarePackedPreparation(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      unsigned index);
+  ArrayRef<unsigned> preparationDependencies(
+      const gfir::StructuredDefinition &definition, unsigned node) const;
+  StringRef preparationEntry(unsigned definition) const {
+    return packedGroups[definition].empty() ? "prepare" : "preparePacked";
+  }
   LogicalResult planRecordStates();
   bool sharedRecordMirror(const gfir::StructuredDefinition &definition) const;
   void planNativeTables();
@@ -926,7 +985,7 @@ private:
                                 unsigned index, StringRef instancePrefix,
                                 StringRef indent = "    ",
                                 bool breakAfter = false);
-  FailureOr<SmallVector<std::string>>
+  FailureOr<SmallVector<PreparationArgument>>
   clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
                    StringRef instancePrefix);
   void planPrivatePreparation();
@@ -973,6 +1032,10 @@ private:
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
+  SmallVector<SmallVector<PackedGroup>> packedGroups;
+  // Per definition and clocked call: its dependencies once the leaves of
+  // packed inputs gave way to what their whole sources read.
+  SmallVector<SmallVector<SmallVector<unsigned>>> callDependencies;
   llvm::BitVector memoizedRules;
   llvm::DenseMap<Operation *, unsigned> bitRegionMemos;
   llvm::DenseMap<Operation *, SmallVector<std::string>> bitRegionMemoFields;
@@ -1289,6 +1352,9 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     preparationSignature(out, definition, tableWireTypes, wholeInput(definition));
     out << ";\n  void reset() noexcept;\n  void discard() noexcept;\n"
            "  void commit() noexcept;\n";
+    if (!packedGroups[index].empty() &&
+        failed(declarePackedPreparation(out, definition, index)))
+      return failure();
   }
   if (configuresBatches.test(index))
     out << "  void configure_batches(gfsim::WorkExecutor *executor);\n";
@@ -1933,6 +1999,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   groupWorkRemaining.resize(program.definitions.size());
   planNativeTables();
   planPrivatePreparation();
+  planPackedInputs();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
       uint64_t work = wireClosure(definition, {output.wire}).count();

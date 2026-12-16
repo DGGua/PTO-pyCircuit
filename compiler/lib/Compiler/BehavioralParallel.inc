@@ -59,8 +59,8 @@ void BehavioralEmitter::planAdaptiveBatches(unsigned module,
     if (!needed.test(node))
       continue;
     auto &edges = dependencies[node];
-    edges.append(definition.dependencies(node).begin(),
-                 definition.dependencies(node).end());
+    auto inputs = preparationDependencies(definition, node);
+    edges.append(inputs.begin(), inputs.end());
     if (node < firstCall)
       continue;
     const auto &call = definition.clockedCalls[node - firstCall];
