@@ -943,7 +943,7 @@ private:
       raw_ostream &out, const gfir::StructuredDefinition &definition,
       unsigned index);
   ArrayRef<unsigned> preparationDependencies(
-      const gfir::StructuredDefinition &definition, unsigned node) const;
+      const gfir::StructuredDefinition &definition, unsigned node);
   StringRef preparationEntry(unsigned definition) const {
     return packedGroups[definition].empty() ? "prepare" : "preparePacked";
   }

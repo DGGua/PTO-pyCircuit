@@ -82,11 +82,13 @@ FailureOr<std::string> BehavioralEmitter::wholeStruct(
 }
 
 ArrayRef<unsigned> BehavioralEmitter::preparationDependencies(
-    const gfir::StructuredDefinition &definition, unsigned node) const {
+    const gfir::StructuredDefinition &definition, unsigned node) {
   const auto &packed =
       callDependencies[&definition - program.definitions.data()];
   const unsigned firstCall = definition.firstClockedCallNode();
-  if (packed.empty() || node < firstCall)
+  // The serial body reads every input field by field, so it keeps the
+  // original dependencies: the leaves precede the calls in one schedule.
+  if (serialBody || packed.empty() || node < firstCall)
     return definition.dependencies(node);
   return packed[node - firstCall];
 }
