@@ -713,6 +713,13 @@ LogicalResult BehavioralEmitter::emitWires(
                           ? scheduleRuleCaptures(definition, outputs, needed)
                           : RuleCaptureSchedule{};
   SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
+  // A wire sunk into a Rule body is not visible where a serial call reads.
+  llvm::BitVector replacedEmitted(definition.wires.size());
+  llvm::BitVector declared = needed;
+  if (!ruleCaptures.owners.empty())
+    for (unsigned wire = 0; wire < definition.wires.size(); ++wire)
+      if (ruleCaptures.owners[wire] < sharedCapture)
+        declared.reset(wire);
   SelectSchedule selectSchedule;
   if (groupSelects)
     selectSchedule = planSelects(definition, needed);
@@ -779,7 +786,8 @@ LogicalResult BehavioralEmitter::emitWires(
       if (adaptivePlan && adaptiveOrdinal < adaptivePlan->size() &&
           index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
         const auto &batch = (*adaptivePlan)[adaptiveOrdinal];
-        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix)))
+        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix,
+                                     declared)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -789,7 +797,8 @@ LogicalResult BehavioralEmitter::emitWires(
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
-        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal)))
+        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal,
+                                        declared)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -798,8 +807,17 @@ LogicalResult BehavioralEmitter::emitWires(
       }
       if (schedule)
         schedule->push_back({index, std::nullopt});
-      if (failed(emitClockedCall(out, definition,
-                                 index - definition.firstClockedCallNode(), instancePrefix)))
+      // A call outside every batch stays on its serial path: the fields
+      // of each input, and the leaves only they read.
+      unsigned call = index - definition.firstClockedCallNode();
+      auto arguments =
+          clockedArguments(definition, call, instancePrefix, false);
+      if (failed(arguments) ||
+          failed(emitReplacedLeaves(out, definition, {index}, declared,
+                                    instancePrefix, "    ",
+                                    &replacedEmitted)) ||
+          failed(emitClockedCall(out, definition, call, instancePrefix, "    ",
+                                 false, *arguments)))
         return failure();
       emitted.set(index);
       continue;
@@ -854,17 +872,8 @@ LogicalResult BehavioralEmitter::emitWires(
                                                          : &definition.wires[lookup->second]);
     if (failed(value))
       return failure();
-    // A direct Table read refers to committed storage for this evaluation.
-    // Prepared results and public ports still take their own snapshots.
-    const bool committedTable =
-        wire.state && isa<ac::TableType>(wire.type) &&
-        isa<ac::TableType>(wire.endpoint.value.getType());
     const bool borrow =
-        committedTable || recordField(definition, wire, instancePrefix).has_value() ||
-        (groupSelects && forwardedBits(definition, index).has_value()) ||
-        (isa<ac::TableType>(wire.type) &&
-         isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
-             wire.endpoint.value.getDefiningOp()));
+        wireBorrowed(index, definition, instancePrefix, groupSelects);
     out << "    const auto " << (borrow ? "&" : "") << wireName(index)
         << " = ";
     if (useWindow && wire.call)

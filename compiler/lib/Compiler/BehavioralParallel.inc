@@ -175,41 +175,47 @@ void BehavioralEmitter::planAdaptiveBatches(unsigned module,
 
 LogicalResult BehavioralEmitter::emitAdaptiveBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    const AdaptiveBatch &batch, StringRef instancePrefix) {
+    const AdaptiveBatch &batch, StringRef instancePrefix,
+    const llvm::BitVector &declared) {
   emittedAdaptiveBatch = true;
-  // Whole inputs are read on this thread before the batch; a task captures
-  // the local that holds each of them.
-  llvm::DenseMap<unsigned, SmallVector<PreparationArgument>> arguments;
-  for (unsigned node : batch.calls) {
-    unsigned index = node - definition.firstClockedCallNode();
-    auto args = clockedArguments(definition, index, instancePrefix);
-    if (failed(args))
-      return failure();
-    hoistWholeInputs(out, index, *args);
-    arguments.try_emplace(index, std::move(*args));
-  }
+  // The serial arm keeps the per-field calls. Whole inputs are read into
+  // locals only on the parallel arm, on this thread before the batch, so a
+  // task captures nothing but those locals.
   out << "    if (pyc_bpar::serial()) {\n";
+  if (failed(emitReplacedLeaves(out, definition, batch.calls, declared,
+                                instancePrefix, "      ")))
+    return failure();
+  auto testLoad =
+      "      pyc_bpar::testLoad(" + std::to_string(batch.id) + "); ";
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
-    auto testLoad = "      pyc_bpar::testLoad(" + std::to_string(batch.id) +
-                    "); ";
-    if (failed(emitClockedCall(out, definition, index, instancePrefix,
-                               testLoad, false, &arguments.at(index))))
+    auto call = clockedArguments(definition, index, instancePrefix, false);
+    if (failed(call) ||
+        failed(emitClockedCall(out, definition, index, instancePrefix,
+                               testLoad, false, *call)))
       return failure();
   }
-  out << "    } else {\n"
-      << "      pyc_bpar::run(" << batch.id << ", " << batch.calls.size()
+  out << "    } else {\n";
+  llvm::DenseMap<unsigned, PreparationCall> arguments;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto call = clockedArguments(definition, index, instancePrefix, true);
+    if (failed(call))
+      return failure();
+    hoistWholeInputs(out, index, *call, "      ");
+    arguments.try_emplace(index, std::move(*call));
+  }
+  out << "      pyc_bpar::run(" << batch.id << ", " << batch.calls.size()
       << ", [&](unsigned pyc_i) {\n"
       << "      switch (pyc_i) {\n";
   for (auto [ordinal, node] : llvm::enumerate(batch.calls)) {
     const std::string indent =
         "      case " + std::to_string(ordinal) + ": ";
     unsigned index = node - definition.firstClockedCallNode();
-    if (failed(emitClockedCall(out, definition, index, instancePrefix, indent,
-                               true, &arguments.at(index))))
+    if (failed(emitClockedCall(out, definition, index, instancePrefix,
+                               indent, true, arguments.at(index))))
       return failure();
   }
-  out << "      default: break;\n      }\n    });\n";
-  out << "    }\n";
+  out << "      default: break;\n      }\n    });\n    }\n";
   return success();
 }

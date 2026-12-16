@@ -440,7 +440,8 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
 
 LogicalResult BehavioralEmitter::emitPreparationBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    const PreparationBatch &batch, unsigned ordinal) {
+    const PreparationBatch &batch, unsigned ordinal,
+    const llvm::BitVector &declared) {
   const auto id = std::to_string(ordinal);
   SmallVector<std::string> flags{"pyc_dispatch_" + id};
   SmallVector<std::string> conditions{flags.front()};
@@ -474,17 +475,6 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     }
     conditions.push_back("(" + flags.back() + " && " + join(misses, " && ") + ")");
   }
-  // Whole inputs are read on this thread before the batch; a task captures
-  // the local that holds each of them.
-  llvm::DenseMap<unsigned, SmallVector<PreparationArgument>> arguments;
-  for (unsigned node : batch.calls) {
-    unsigned index = node - definition.firstClockedCallNode();
-    auto args = clockedArguments(definition, index, {});
-    if (failed(args))
-      return failure();
-    hoistWholeInputs(out, index, *args);
-    arguments.try_emplace(index, std::move(*args));
-  }
   out << "    if (";
   if (flags.size() == 1)
     out << flags.front();
@@ -494,13 +484,25 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
   if (flags.size() != 1)
     out << " && (" << join(conditions, " || ") << ')';
   out << ") {\n";
+  // Whole inputs are read into locals only on the dispatch arm, on this
+  // thread before the batch; the serial arm keeps the per-field calls.
+  llvm::DenseMap<unsigned, PreparationCall> arguments;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto call = clockedArguments(definition, index, {}, true);
+    if (failed(call))
+      return failure();
+    hoistWholeInputs(out, index, *call, "      ");
+    arguments.try_emplace(index, std::move(*call));
+  }
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     const auto &call = definition.clockedCalls[index];
     auto member = instanceName(call.receiver);
     if (failed(member))
       return failure();
-    const auto &args = arguments.at(index);
+    const auto &prepared = arguments.at(index);
+    const auto &args = prepared.arguments;
     auto task = "pyc_task_" + std::to_string(index);
     SmallVector<std::string> frozen;
     for (auto [position, argument] : llvm::enumerate(args)) {
@@ -509,7 +511,8 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
                        " = " + argument.value);
     }
     out << "      auto " << task << " = [this, " << join(frozen, ", ") << "] { "
-        << *member << "." << preparationEntry(call.definition) << "(";
+        << *member << "."
+        << (prepared.packed ? "preparePacked" : "prepare") << "(";
     llvm::interleaveComma(llvm::seq<unsigned>(0, args.size()), out,
                           [&](unsigned position) {
                             out << "pyc_arg_" << position;
@@ -521,10 +524,15 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     out << "pyc_behavior::workItem(pyc_task_" << node - definition.firstClockedCallNode() << ')';
   });
   out << "};\n      pyc_executor->run(pyc_tasks);\n    } else {\n";
+  if (failed(emitReplacedLeaves(out, definition, batch.calls, declared, {},
+                                "      ")))
+    return failure();
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
-    if (failed(emitClockedCall(out, definition, index, {}, "    ",
-                               false, &arguments.at(index))))
+    auto call = clockedArguments(definition, index, {}, false);
+    if (failed(call) ||
+        failed(emitClockedCall(out, definition, index, {}, "    ", false,
+                               *call)))
       return failure();
   }
   out << "    }\n";

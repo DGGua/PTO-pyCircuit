@@ -406,41 +406,91 @@ LogicalResult BehavioralEmitter::declarePackedPreparation(
   return success();
 }
 
-void BehavioralEmitter::hoistWholeInputs(
-    raw_ostream &out, unsigned index, SmallVector<PreparationArgument> &args) {
+void BehavioralEmitter::hoistWholeInputs(raw_ostream &out, unsigned index,
+                                             PreparationCall &call,
+                                             StringRef indent) {
   // The caller's thread reads a whole input before its batch; a task only
   // captures the local that holds it.
-  for (auto [position, argument] : llvm::enumerate(args)) {
+  for (auto [position, argument] : llvm::enumerate(call.arguments)) {
     if (!argument.whole)
       continue;
     auto local = "pyc_whole_" + std::to_string(index) + "_" +
                  std::to_string(position);
-    out << "    const auto " << local << " = " << argument.value << ";\n";
+    out << indent << "const auto " << local << " = " << argument.value << ";\n";
     argument.value = local;
   }
+}
+
+bool BehavioralEmitter::wireBorrowed(
+    unsigned index, const gfir::StructuredDefinition &definition,
+    StringRef instancePrefix, bool groupSelects) const {
+  const auto &wire = definition.wires[index];
+  // A direct Table read refers to committed storage for this evaluation.
+  // Prepared results and public ports still take their own snapshots.
+  const bool committedTable =
+      wire.state && isa<ac::TableType>(wire.type) &&
+      isa<ac::TableType>(wire.endpoint.value.getType());
+  return committedTable ||
+         recordField(definition, wire, instancePrefix).has_value() ||
+         (groupSelects && forwardedBits(definition, index).has_value()) ||
+         (isa<ac::TableType>(wire.type) &&
+          isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
+              wire.endpoint.value.getDefiningOp()));
+}
+
+LogicalResult BehavioralEmitter::emitReplacedLeaves(
+    raw_ostream &out, const gfir::StructuredDefinition &definition,
+    ArrayRef<unsigned> calls, const llvm::BitVector &declared,
+    StringRef instancePrefix, StringRef indent, llvm::BitVector *emitted) {
+  // A call on its serial path reads a packed input field by field, so the
+  // leaves the whole images replaced are emitted there, with what only
+  // they read.
+  const unsigned wires = definition.wires.size();
+  llvm::BitVector replaced(wires);
+  SmallVector<unsigned> pending;
+  for (unsigned node : calls)
+    for (unsigned dependency : definition.dependencies(node))
+      pending.push_back(dependency);
+  while (!pending.empty()) {
+    unsigned at = pending.pop_back_val();
+    if (at >= wires || replaced.test(at) || declared.test(at) ||
+        isa<BlockArgument>(definition.wires[at].endpoint.value))
+      continue;
+    replaced.set(at);
+    pending.append(definition.wires[at].dependencies.begin(),
+                   definition.wires[at].dependencies.end());
+  }
+  if (emitted)
+    for (unsigned at : replaced.set_bits())
+      if (emitted->test(at))
+        replaced.reset(at);
+  for (unsigned at : definition.order) {
+    if (at >= wires || !replaced.test(at))
+      continue;
+    const auto &wire = definition.wires[at];
+    auto value = expression(wire, definition, instancePrefix);
+    if (failed(value))
+      return failure();
+    out << indent << "const auto "
+        << (wireBorrowed(at, definition, instancePrefix, false) ? "&" : "")
+        << wireName(at) << " = " << *value << ";\n";
+  }
+  if (emitted)
+    *emitted |= replaced;
+  return success();
 }
 
 LogicalResult BehavioralEmitter::emitClockedCall(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     unsigned index, StringRef instancePrefix, StringRef indent, bool breakAfter,
-    const SmallVector<PreparationArgument> *arguments) {
-  const auto &call = definition.clockedCalls[index];
-  auto member = instanceName(call.receiver);
-  SmallVector<PreparationArgument> computed;
-  if (!arguments) {
-    auto args = clockedArguments(definition, index, instancePrefix);
-    if (failed(args))
-      return failure();
-    computed = std::move(*args);
-    arguments = &computed;
-  }
+    const PreparationCall &call) {
+  auto member = instanceName(definition.clockedCalls[index].receiver);
   if (failed(member))
     return failure();
   out << indent << instancePrefix << *member << "."
-      << preparationEntry(call.definition) << "(";
-  llvm::interleaveComma(*arguments, out, [&](const PreparationArgument &arg) {
-    out << arg.value;
-  });
+      << (call.packed ? "preparePacked" : "prepare") << "(";
+  auto value = [&](const PreparationArgument &arg) { out << arg.value; };
+  llvm::interleaveComma(call.arguments, out, value);
   out << ");";
   if (breakAfter)
     out << " break;";
@@ -448,12 +498,15 @@ LogicalResult BehavioralEmitter::emitClockedCall(
   return success();
 }
 
-FailureOr<SmallVector<PreparationArgument>> BehavioralEmitter::clockedArguments(
-    const gfir::StructuredDefinition &definition, unsigned index, StringRef instancePrefix) {
+FailureOr<PreparationCall> BehavioralEmitter::clockedArguments(
+    const gfir::StructuredDefinition &definition, unsigned index,
+    StringRef instancePrefix, bool packed) {
   const auto &call = definition.clockedCalls[index];
   const auto &child = program.definitions[call.definition];
   auto operation = call.operation;
-  SmallVector<PreparationArgument> args;
+  PreparationCall result;
+  result.packed = packed && !packedGroups[call.definition].empty();
+  auto &args = result.arguments;
   auto push = [&](std::string value, unsigned width = 0, bool whole = false) {
     args.push_back({std::move(value), width, whole});
   };
@@ -488,7 +541,7 @@ FailureOr<SmallVector<PreparationArgument>> BehavioralEmitter::clockedArguments(
       });
       if (leaf == leaves.end())
         return operation.emitOpError("clocked child preparation input is unresolved");
-      const PackedGroup *group = groupAt(groups, position);
+      const PackedGroup *group = packed ? groupAt(groups, position) : nullptr;
       if (!group) {
         push(wireName(*leaf), child.wires[input].width);
       } else if (position == group->first) {
@@ -541,7 +594,7 @@ FailureOr<SmallVector<PreparationArgument>> BehavioralEmitter::clockedArguments(
     }
     push("{" + join(candidates, ", ") + "}");
   }
-  return args;
+  return result;
 }
 
 void BehavioralEmitter::planRootSampleOutputs(ArrayRef<unsigned> preparation) {

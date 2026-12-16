@@ -751,6 +751,13 @@ struct PreparationArgument {
   bool whole = false;
 };
 
+// One call of a child preparation entry.
+struct PreparationCall {
+  SmallVector<PreparationArgument> arguments;
+  // The arguments follow preparePacked; otherwise the plain prepare.
+  bool packed = false;
+};
+
 void preparationSignature(raw_ostream &out,
                           const gfir::StructuredDefinition &definition,
                           const TableWireTypes &tables,
@@ -919,8 +926,19 @@ private:
       const gfir::StructuredDefinition &child, const PackedGroup &group,
       StringRef instancePrefix);
   void planPackedInputs();
-  void hoistWholeInputs(raw_ostream &out, unsigned index,
-                        SmallVector<PreparationArgument> &args);
+  // Names each whole input of a call after a local emitted before its batch.
+  void hoistWholeInputs(raw_ostream &out, unsigned index, PreparationCall &call,
+                        StringRef indent);
+  // Emits the leaves that whole inputs replaced, for a call that stays on
+  // its serial path. `emitted` remembers them across calls of one scope.
+  LogicalResult emitReplacedLeaves(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      ArrayRef<unsigned> calls, const llvm::BitVector &declared,
+      StringRef instancePrefix, StringRef indent,
+      llvm::BitVector *emitted = nullptr);
+  bool wireBorrowed(unsigned index,
+                    const gfir::StructuredDefinition &definition,
+                    StringRef instancePrefix, bool groupSelects) const;
   LogicalResult declarePackedPreparation(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
       unsigned index);
@@ -1036,12 +1054,11 @@ private:
       StringRef instancePrefix = {});
   LogicalResult emitClockedCall(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
-      unsigned index, StringRef instancePrefix, StringRef indent = "    ",
-      bool breakAfter = false,
-      const SmallVector<PreparationArgument> *arguments = nullptr);
-  FailureOr<SmallVector<PreparationArgument>>
+      unsigned index, StringRef instancePrefix, StringRef indent,
+      bool breakAfter, const PreparationCall &call);
+  FailureOr<PreparationCall>
   clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
-                   StringRef instancePrefix);
+                   StringRef instancePrefix, bool packed);
   void planPrivatePreparation();
   PreparationWork estimatePreparationWork(unsigned module, const llvm::BitVector &needed);
   unsigned estimateMemoPreview(const gfir::StructuredDefinition &definition,
@@ -1050,9 +1067,10 @@ private:
   bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
                                 unsigned index) const;
   PreparationSchedule planPreparationBatches(unsigned module, const llvm::BitVector &needed);
-  LogicalResult emitPreparationBatch(raw_ostream &out,
-                                     const gfir::StructuredDefinition &definition,
-                                     const PreparationBatch &batch, unsigned ordinal);
+  LogicalResult emitPreparationBatch(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      const PreparationBatch &batch, unsigned ordinal,
+      const llvm::BitVector &declared);
   LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
   void planParallelLevels();
   void planAdaptiveBatches(unsigned module, const llvm::BitVector &needed,
@@ -1060,7 +1078,8 @@ private:
   LogicalResult emitAdaptiveBatch(raw_ostream &out,
                                   const gfir::StructuredDefinition &definition,
                                   const AdaptiveBatch &batch,
-                                  StringRef instancePrefix);
+                                  StringRef instancePrefix,
+                                  const llvm::BitVector &declared);
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
