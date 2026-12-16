@@ -720,14 +720,30 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     if (!whole && !groupAt(groups, position))
       declaredInputs.insert(input);
 
+  // Leaves of one input port share a copy of it.
+  sharedSources.clear();
+  nextSource = 0;
+  readUses.clear();
+  for (auto [index, wire] : llvm::enumerate(definition.wires))
+    if (isa<BlockArgument>(wire.endpoint.value) &&
+        declaredInputs.contains(index) &&
+        !isa<ac::TableType>(wire.endpoint.value.getType()))
+      ++readUses
+          [inputs[cast<BlockArgument>(wire.endpoint.value).getArgNumber()]];
   for (auto [index, wire] : llvm::enumerate(definition.wires)) {
     if (!isa<BlockArgument>(wire.endpoint.value) ||
         !declaredInputs.contains(index))
       continue;
     auto arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
     const bool directTable = isa<ac::TableType>(wire.endpoint.value.getType());
+    auto value = directTable
+                      ? FailureOr<std::string>(graphLeaf(wire, inputs[arg]))
+                      : sharedLeaf(work, "    ", wire,
+                                   graphLeaf(wire, inputs[arg]));
+    if (failed(value))
+      return failure();
     work << "    const auto " << (directTable ? "&" : "") << wireName(index)
-           << " = " << graphLeaf(wire, inputs[arg]) << ";\n";
+           << " = " << *value << ";\n";
   }
   if (isClocked(definition)) {
     work << "    pyc_body." << preparationEntry(program.rootIndex) << "(";

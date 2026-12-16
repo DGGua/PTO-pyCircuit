@@ -81,9 +81,9 @@ module attributes {gfir.contract = 1 : i64} {
     gfir.yield %out : !Item
   }
 
-  gfir.module @Packed(%offer: !bit, %data: !byte, %tag: !byte, %take: !bit) -> (!byte, !byte, !byte, !byte, !byte, !byte, !byte)
-      attributes {source_owner = {package = "", path = "packed.py"}, input_names = ["offer", "data", "tag", "take"],
-                  output_names = ["queued", "sourced", "gated", "gated_source", "offered", "tied", "hazy"], domains = ["default"]} {
+  gfir.module @Packed(%offer: !bit, %data: !byte, %tag: !byte, %take: !bit, %note: !Item) -> (!byte, !byte, !byte, !byte, !byte, !byte, !byte, !byte)
+      attributes {source_owner = {package = "", path = "packed.py"}, input_names = ["offer", "data", "tag", "take", "note"],
+                  output_names = ["queued", "sourced", "gated", "gated_source", "offered", "tied", "hazy", "mixed"], domains = ["default"]} {
     gfir.instance @queue of @Fifo
     %item = ac.struct.create(%data, %tag) : (!byte, !byte) -> !Item
     %ready = gfir.call @queue["raw_in"](%offer, %item) : (!bit, !Item) -> !bit
@@ -113,7 +113,11 @@ module attributes {gfir.contract = 1 : i64} {
     %hazy_item = ac.struct.create(%hazy_data, %tied_tag) : (!byte, !byte) -> !Item
     gfir.instance @tap_hazy of @Tap
     %hazy = gfir.call @tap_hazy(%hazy_item) : (!Item) -> (!byte)
-    gfir.yield %queued, %sourced, %gated, %gated_source, %offered, %tied, %hazy : !byte, !byte, !byte, !byte, !byte, !byte, !byte
+    // A pure output slices an input port field by field in Work().
+    %note_data = ac.struct.get %note["data"] : (!Item) -> !byte
+    %note_tag = ac.struct.get %note["tag"] : (!Item) -> !byte
+    %mixed = "ac.bits.binary"(%note_data, %note_tag) {opcode = "xor"} : (!byte, !byte) -> !byte
+    gfir.yield %queued, %sourced, %gated, %gated_source, %offered, %tied, %hazy, %mixed : !byte, !byte, !byte, !byte, !byte, !byte, !byte, !byte
   }
   gfir.root @Packed kind "module" {
     domains = [{name = "default", edge = "rising", clock = {generated = "pyc_clk"}, reset = {generated = "pyc_rst"}}]

@@ -27,9 +27,11 @@ int main(int argc, char **argv) {
   require(argc == 2, "expected worker count");
   gfsim::WorkExecutor executor(std::stoul(argv[1]));
   pyc_root root("packed", &executor);
-  root.pyc_7079635f636c6b = level(false);
-  root.pyc_7079635f727374 = level(false);
-  root.Reset();
+    root.pyc_7079635f636c6b = level(false);
+    root.pyc_7079635f727374 = level(false);
+    root.note = decltype(root.note)::fromPacked(
+        gfsim::FourState<16>::known(gfsim::Bits<16>{0x1122}));
+    root.Reset();
   root.Xfer();
   // A head is readable on the edge after its offer and while it is taken.
   // `held` is the item the Source committed on the previous edge; `offered`
@@ -57,6 +59,7 @@ int main(int argc, char **argv) {
     // A StructCreate of constants arrives as one literal of the same value.
     require(isByte(root.tied, 0x11), "constant whole input");
     require(isByte(root.hazy, -1), "unknown constant whole input");
+    require(isByte(root.mixed, 0x33), "input port read field by field");
   };
   edge(true, byte(0x5a), byte(0x0f), false);
   check(0x00, 0x00, 0x00, 0x00, 0x55);

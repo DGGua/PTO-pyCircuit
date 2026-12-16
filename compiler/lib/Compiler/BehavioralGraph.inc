@@ -720,6 +720,33 @@ LogicalResult BehavioralEmitter::emitWires(
     for (unsigned wire = 0; wire < definition.wires.size(); ++wire)
       if (ruleCaptures.owners[wire] < sharedCapture)
         declared.reset(wire);
+  // Leaves of one committed read share a copy of it once the body reads
+  // it again. A wire sunk into a Rule body keeps its own read.
+  sharedSources.clear();
+  nextSource = 0;
+  readUses.clear();
+  if (!windowReads) {
+    llvm::BitVector leaves = needed;
+    if (!serialBody) {
+      SmallVector<unsigned> calls;
+      for (unsigned node : definition.order)
+        if (needed.test(node) && node >= definition.firstClockedCallNode())
+          calls.push_back(node);
+      leaves |= replacedLeaves(definition, calls, declared);
+    }
+    for (unsigned at : definition.order) {
+      if (at >= definition.wires.size() || !leaves.test(at) ||
+          (!ruleCaptures.owners.empty() &&
+           ruleCaptures.owners[at] < sharedCapture))
+        continue;
+      const auto &wire = definition.wires[at];
+      if (isa<BlockArgument>(wire.endpoint.value) || !sharedSource(wire))
+        continue;
+      auto value = expression(wire, definition, instancePrefix);
+      if (auto read = slicedRead(wire, failed(value) ? "" : *value))
+        ++readUses[*read];
+    }
+  }
   SelectSchedule selectSchedule;
   if (groupSelects)
     selectSchedule = planSelects(definition, needed);
@@ -876,6 +903,9 @@ LogicalResult BehavioralEmitter::emitWires(
       return failure();
     const bool borrow =
         wireBorrowed(index, definition, instancePrefix, groupSelects);
+    value = sharedLeaf(out, "    ", wire, std::move(*value));
+    if (failed(value))
+      return failure();
     out << "    const auto " << (borrow ? "&" : "") << wireName(index)
         << " = ";
     if (useWindow && wire.call)

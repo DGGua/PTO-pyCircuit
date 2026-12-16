@@ -751,6 +751,57 @@ struct PreparationArgument {
   bool whole = false;
 };
 
+// The committed read that a leaf of the form slice(pack(E), low) reads,
+// when every leaf of the same source reads the same E. Only a FIFO view,
+// a State, a Memory, a Rule result or an input port qualifies: committed
+// state that no preparation of the body changes between two reads.
+std::optional<std::string> slicedRead(const gfir::StructuredWire &wire,
+                                      StringRef value) {
+  if (!(wire.fifoQuery || wire.memory || wire.state || wire.ruleResult ||
+        isa<BlockArgument>(wire.endpoint.value)))
+    return std::nullopt;
+  constexpr StringRef form = "pyc_behavior::slice<";
+  constexpr StringRef pack = ">(pyc_behavior::pack(";
+  auto open = value.find(pack);
+  auto close = value.rfind("), ");
+  if (!value.starts_with(form) || !value.ends_with(")") ||
+      open == StringRef::npos || close == StringRef::npos ||
+      close < open + pack.size())
+    return std::nullopt;
+  StringRef low = value.slice(close + 3, value.size() - 1);
+  if (llvm::any_of(low, [](char digit) { return !llvm::isDigit(digit); }))
+    return std::nullopt;
+  return value.substr(open + pack.size(), close - open - pack.size()).str();
+}
+
+// A leaf that slices a committed read.
+bool sharedSource(const gfir::StructuredWire &wire) {
+  return wire.fifoQuery || wire.memory || wire.state || wire.ruleResult;
+}
+
+// The leaves that whole inputs replaced for a set of calls: the closure of
+// their original dependencies that the body does not declare.
+llvm::BitVector replacedLeaves(const gfir::StructuredDefinition &definition,
+                               ArrayRef<unsigned> calls,
+                               const llvm::BitVector &declared) {
+  const unsigned wires = definition.wires.size();
+  llvm::BitVector replaced(wires);
+  SmallVector<unsigned> pending;
+  for (unsigned node : calls)
+    for (unsigned dependency : definition.dependencies(node))
+      pending.push_back(dependency);
+  while (!pending.empty()) {
+    unsigned at = pending.pop_back_val();
+    if (at >= wires || replaced.test(at) || declared.test(at) ||
+        isa<BlockArgument>(definition.wires[at].endpoint.value))
+      continue;
+    replaced.set(at);
+    pending.append(definition.wires[at].dependencies.begin(),
+                   definition.wires[at].dependencies.end());
+  }
+  return replaced;
+}
+
 // One call of a child preparation entry.
 struct PreparationCall {
   SmallVector<PreparationArgument> arguments;
@@ -939,6 +990,13 @@ private:
   bool wireBorrowed(unsigned index,
                     const gfir::StructuredDefinition &definition,
                     StringRef instancePrefix, bool groupSelects) const;
+  // Names the one copy of a committed read that a leaf slices.
+  FailureOr<std::string> sharedLeaf(raw_ostream &out, StringRef indent,
+                                    const gfir::StructuredWire &wire,
+                                    std::string value);
+  llvm::StringMap<unsigned> readUses;
+  llvm::StringMap<std::string> sharedSources;
+  unsigned nextSource = 0;
   LogicalResult declarePackedPreparation(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
       unsigned index);

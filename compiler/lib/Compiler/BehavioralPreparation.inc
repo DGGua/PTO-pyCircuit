@@ -440,43 +440,56 @@ bool BehavioralEmitter::wireBorrowed(
               wire.endpoint.value.getDefiningOp()));
 }
 
+FailureOr<std::string> BehavioralEmitter::sharedLeaf(
+    raw_ostream &out, StringRef indent, const gfir::StructuredWire &wire,
+    std::string value) {
+  // data() and value() are calls the compiler cannot merge, so the leaves
+  // of one read slice a single copy of it once the body reads it again.
+  const std::string read = slicedRead(wire, value).value_or(std::string());
+  if (read.empty() || readUses.lookup(read) < 2)
+    return value;
+  auto found = sharedSources.find(read);
+  if (found == sharedSources.end()) {
+    found = sharedSources
+                .try_emplace(read, "pyc_src_" + std::to_string(nextSource++))
+                .first;
+    out << indent << "const auto " << found->second << " = " << found->first()
+        << ";\n";
+  }
+  constexpr StringRef pack = ">(pyc_behavior::pack(";
+  auto open = value.find(pack);
+  value.replace(open + pack.size(), read.size(), found->second);
+  return value;
+}
+
 LogicalResult BehavioralEmitter::emitReplacedLeaves(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> calls, const llvm::BitVector &declared,
     StringRef instancePrefix, StringRef indent, llvm::BitVector *emitted) {
   // A call on its serial path reads a packed input field by field, so the
   // leaves the whole images replaced are emitted there, with what only
-  // they read.
-  const unsigned wires = definition.wires.size();
-  llvm::BitVector replaced(wires);
-  SmallVector<unsigned> pending;
-  for (unsigned node : calls)
-    for (unsigned dependency : definition.dependencies(node))
-      pending.push_back(dependency);
-  while (!pending.empty()) {
-    unsigned at = pending.pop_back_val();
-    if (at >= wires || replaced.test(at) || declared.test(at) ||
-        isa<BlockArgument>(definition.wires[at].endpoint.value))
-      continue;
-    replaced.set(at);
-    pending.append(definition.wires[at].dependencies.begin(),
-                   definition.wires[at].dependencies.end());
-  }
+  // they read. They live in a block, so the shared reads end with it.
+  llvm::BitVector replaced = replacedLeaves(definition, calls, declared);
   if (emitted)
     for (unsigned at : replaced.set_bits())
       if (emitted->test(at))
         replaced.reset(at);
+  auto outer = sharedSources;
   for (unsigned at : definition.order) {
-    if (at >= wires || !replaced.test(at))
+    if (at >= definition.wires.size() || !replaced.test(at))
       continue;
     const auto &wire = definition.wires[at];
     auto value = expression(wire, definition, instancePrefix);
+    if (failed(value))
+      return failure();
+    value = sharedLeaf(out, indent, wire, std::move(*value));
     if (failed(value))
       return failure();
     out << indent << "const auto "
         << (wireBorrowed(at, definition, instancePrefix, false) ? "&" : "")
         << wireName(at) << " = " << *value << ";\n";
   }
+  sharedSources = std::move(outer);
   if (emitted)
     *emitted |= replaced;
   return success();
