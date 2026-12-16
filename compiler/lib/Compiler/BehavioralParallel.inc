@@ -177,15 +177,26 @@ LogicalResult BehavioralEmitter::emitAdaptiveBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     const AdaptiveBatch &batch, StringRef instancePrefix) {
   emittedAdaptiveBatch = true;
-  out << "    if (pyc_bpar::serial()) {\n";
-  for (unsigned node : batch.calls)
-    if (failed(emitClockedCall(out, definition,
-                               node - definition.firstClockedCallNode(),
-                               instancePrefix,
-                               "      pyc_bpar::testLoad(" +
-                                   std::to_string(batch.id) + "); ",
-                               false)))
+  // Whole inputs are read on this thread before the batch; a task captures
+  // the local that holds each of them.
+  llvm::DenseMap<unsigned, SmallVector<PreparationArgument>> arguments;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto args = clockedArguments(definition, index, instancePrefix);
+    if (failed(args))
       return failure();
+    hoistWholeInputs(out, index, *args);
+    arguments.try_emplace(index, std::move(*args));
+  }
+  out << "    if (pyc_bpar::serial()) {\n";
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto testLoad = "      pyc_bpar::testLoad(" + std::to_string(batch.id) +
+                    "); ";
+    if (failed(emitClockedCall(out, definition, index, instancePrefix,
+                               testLoad, false, &arguments.at(index))))
+      return failure();
+  }
   out << "    } else {\n"
       << "      pyc_bpar::run(" << batch.id << ", " << batch.calls.size()
       << ", [&](unsigned pyc_i) {\n"
@@ -193,9 +204,9 @@ LogicalResult BehavioralEmitter::emitAdaptiveBatch(
   for (auto [ordinal, node] : llvm::enumerate(batch.calls)) {
     const std::string indent =
         "      case " + std::to_string(ordinal) + ": ";
-    if (failed(emitClockedCall(out, definition,
-                               node - definition.firstClockedCallNode(),
-                               instancePrefix, indent, true)))
+    unsigned index = node - definition.firstClockedCallNode();
+    if (failed(emitClockedCall(out, definition, index, instancePrefix, indent,
+                               true, &arguments.at(index))))
       return failure();
   }
   out << "      default: break;\n      }\n    });\n";

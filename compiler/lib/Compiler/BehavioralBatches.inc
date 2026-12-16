@@ -474,6 +474,17 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     }
     conditions.push_back("(" + flags.back() + " && " + join(misses, " && ") + ")");
   }
+  // Whole inputs are read on this thread before the batch; a task captures
+  // the local that holds each of them.
+  llvm::DenseMap<unsigned, SmallVector<PreparationArgument>> arguments;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto args = clockedArguments(definition, index, {});
+    if (failed(args))
+      return failure();
+    hoistWholeInputs(out, index, *args);
+    arguments.try_emplace(index, std::move(*args));
+  }
   out << "    if (";
   if (flags.size() == 1)
     out << flags.front();
@@ -487,27 +498,19 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     unsigned index = node - definition.firstClockedCallNode();
     const auto &call = definition.clockedCalls[index];
     auto member = instanceName(call.receiver);
-    auto args = clockedArguments(definition, index, {});
-    if (failed(member) || failed(args))
+    if (failed(member))
       return failure();
+    const auto &args = arguments.at(index);
     auto task = "pyc_task_" + std::to_string(index);
     SmallVector<std::string> frozen;
-    for (auto [position, argument] : llvm::enumerate(*args)) {
-      auto name = "pyc_arg_" + std::to_string(position);
-      std::string expression = argument.value;
-      // A whole input is a temporary; a borrowed capture needs a local.
-      if (argument.whole) {
-        expression = "pyc_whole_" + std::to_string(index) + "_" +
-                     std::to_string(position);
-        out << "      const auto " << expression << " = " << argument.value
-            << ";\n";
-      }
-      auto borrow = argument.width > 64 ? "&" : "";
-      frozen.push_back(borrow + name + " = " + expression);
+    for (auto [position, argument] : llvm::enumerate(args)) {
+      auto borrow = std::string(argument.width > 64 ? "&" : "");
+      frozen.push_back(borrow + "pyc_arg_" + std::to_string(position) +
+                       " = " + argument.value);
     }
     out << "      auto " << task << " = [this, " << join(frozen, ", ") << "] { "
         << *member << "." << preparationEntry(call.definition) << "(";
-    llvm::interleaveComma(llvm::seq<unsigned>(0, args->size()), out,
+    llvm::interleaveComma(llvm::seq<unsigned>(0, args.size()), out,
                           [&](unsigned position) {
                             out << "pyc_arg_" << position;
                           });
@@ -518,9 +521,12 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     out << "pyc_behavior::workItem(pyc_task_" << node - definition.firstClockedCallNode() << ')';
   });
   out << "};\n      pyc_executor->run(pyc_tasks);\n    } else {\n";
-  for (unsigned node : batch.calls)
-    if (failed(emitClockedCall(out, definition, node - definition.firstClockedCallNode(), {})))
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    if (failed(emitClockedCall(out, definition, index, {}, "    ",
+                               false, &arguments.at(index))))
       return failure();
+  }
   out << "    }\n";
   return success();
 }

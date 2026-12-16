@@ -87,6 +87,90 @@ ArrayRef<unsigned> BehavioralEmitter::preparationDependencies(
   return packed[node - firstCall];
 }
 
+FailureOr<SmallVector<GroupField>> BehavioralEmitter::planGroupFields(
+    const gfir::StructuredDefinition &definition,
+    const PackedGroup &group) const {
+  auto width = [&](Type type) -> FailureOr<unsigned> {
+    auto bits = analysis.getPackedWidth(type, {}, definition.module);
+    if (failed(bits) || *bits > std::numeric_limits<unsigned>::max())
+      return failure();
+    return unsigned(*bits);
+  };
+  if (!group.created) {
+    auto bits = width(group.argument.getType());
+    if (failed(bits))
+      return failure();
+    return SmallVector<GroupField>{{group.first, group.count, 0, *bits}};
+  }
+  auto record =
+      analysis.lookupStruct(cast<ac::StructType>(group.argument.getType()));
+  if (!record)
+    return failure();
+  SmallVector<GroupField> fields;
+  for (auto [index, raw] : llvm::enumerate(record.getFields())) {
+    auto field = cast<DictionaryAttr>(raw);
+    GroupField input{0, 0, unsigned(index), 0};
+    for (unsigned at = group.first; at < group.first + group.count; ++at) {
+      const auto &leaf = definition.wires[definition.preparationInputs[at]];
+      if (leaf.endpoint.path.front() != field.getAs<StringAttr>("name"))
+        continue;
+      if (!input.count)
+        input.first = at;
+      ++input.count;
+    }
+    if (!input.count)
+      continue;
+    Type type = field.getAs<TypeAttr>("type").getValue();
+    if (isa<ac::StructType>(type)) {
+      auto bits = width(type);
+      if (failed(bits))
+        return failure();
+      input.width = *bits;
+    }
+    fields.push_back(input);
+  }
+  return fields;
+}
+
+FailureOr<BehavioralEmitter::GroupInput> BehavioralEmitter::groupInput(
+    const gfir::StructuredDefinition &caller, Value actual,
+    const gfir::StructuredDefinition &child, const PackedGroup &group,
+    StringRef instancePrefix) {
+  const auto &leaves = caller.valueWires.find(actual)->second;
+  GroupInput input;
+  for (unsigned at = group.first; at < group.first + group.count; ++at) {
+    const auto &path = child.wires[child.preparationInputs[at]].endpoint.path;
+    auto leaf = llvm::find_if(leaves, [&](unsigned wire) {
+      return caller.wires[wire].endpoint.path == path;
+    });
+    if (leaf == leaves.end())
+      return failure();
+    input.leaves.push_back(*leaf);
+  }
+  auto create = actual.getDefiningOp<ac::StructCreateOp>();
+  if (group.created && !create)
+    return failure();
+  for (const GroupField &field : group.fields) {
+    unsigned at = field.first - group.first;
+    if (!field.width) {
+      input.named.push_back(input.leaves[at]);
+      input.fields.push_back(
+          {wireName(input.leaves[at]),
+           child.wires[child.preparationInputs[field.first]].width, false});
+      continue;
+    }
+    SmallVector<unsigned> named, reads;
+    Value source = group.created ? create->getOperand(field.index) : actual;
+    auto whole = wholeStruct(source, caller, instancePrefix, named, reads);
+    if (failed(whole))
+      return failure();
+    input.named.append(named);
+    input.reads.append(reads);
+    input.fields.push_back({std::move(*whole), field.width, true});
+  }
+  return input;
+}
+
 void BehavioralEmitter::planPackedInputs() {
   packedGroups.resize(program.definitions.size());
   callDependencies.resize(program.definitions.size());
@@ -109,27 +193,40 @@ void BehavioralEmitter::planPackedInputs() {
       if (packable)
         while (last < inputs.size() && !plain(last))
           ++last;
-      if (packable && last - first >= 2) {
-        auto width =
-            analysis.getPackedWidth(argument.getType(), {}, definition.module);
-        if (succeeded(width) && *width <= std::numeric_limits<unsigned>::max())
-          candidates.push_back(
-              {argument, first, last - first, unsigned(*width)});
-      }
+      if (packable && last - first >= 2)
+        candidates.push_back({argument, first, last - first});
       first = std::max(last, first + 1);
     }
     if (candidates.empty())
       continue;
+    // How a caller passes a group: one whole image, or the fields of a
+    // StructCreate it assembles itself. A group packs only where every
+    // caller agrees.
+    enum class Shape { None, Whole, Created };
     struct SiteInput {
-      // Caller leaves of the group members.
-      SmallVector<unsigned> leaves, named, reads;
-      bool whole = false;
+      Shape shape = Shape::None;
+      GroupInput input;
     };
     const unsigned count = candidates.size();
-    SmallVector<SmallVector<SiteInput>> sites(program.definitions.size());
-    // A group stays packed only where every caller passes it whole. The
-    // root body holds its input ports whole and has no other caller.
-    SmallVector<bool> whole(count, true);
+    SmallVector<bool> same(count, true), first(count, true);
+    SmallVector<bool> packed(count, false);
+    // The root body holds its input ports whole and has no other caller.
+    SmallVector<Shape> shape(count, index == program.rootIndex
+                                       ? Shape::Whole
+                                       : Shape::None);
+    SmallVector<SmallVector<GroupField>> created(count), wholeFields(count);
+    auto packsField = [](const GroupField &field) { return field.width != 0; };
+    for (auto [ordinal, group] : llvm::enumerate(candidates)) {
+      group.created = true;
+      auto fields = planGroupFields(definition, group);
+      if (succeeded(fields) && llvm::any_of(*fields, packsField))
+        created[ordinal] = std::move(*fields);
+      group.created = false;
+      fields = planGroupFields(definition, group);
+      if (succeeded(fields))
+        wholeFields[ordinal] = std::move(*fields);
+    }
+    SmallVector<SmallVector<SiteInput, 0>, 0> sites(program.definitions.size());
     for (auto [callerIndex, caller] : llvm::enumerate(program.definitions))
       for (auto [call, clocked] : llvm::enumerate(caller.clockedCalls)) {
         if (clocked.definition != index)
@@ -137,29 +234,43 @@ void BehavioralEmitter::planPackedInputs() {
         auto &site = sites[callerIndex];
         if (site.empty())
           site.resize(caller.clockedCalls.size() * count);
+        auto operation = clocked.operation;
         for (auto [ordinal, group] : llvm::enumerate(candidates)) {
-          auto operation = clocked.operation;
-          auto actual = operation.getInputs()[group.argument.getArgNumber()];
-          const auto &leaves = caller.valueWires.find(actual)->second;
           auto &input = site[call * count + ordinal];
-          for (unsigned member = 0; member < group.count; ++member) {
-            unsigned at = definition.preparationInputs[group.first + member];
-            const auto &endpoint = definition.wires[at].endpoint;
-            auto found = llvm::find_if(leaves, [&](unsigned wire) {
-              return caller.wires[wire].endpoint.path == endpoint.path;
-            });
-            if (found != leaves.end())
-              input.leaves.push_back(*found);
+          auto actual = operation.getInputs()[group.argument.getArgNumber()];
+          if (!created[ordinal].empty()) {
+            group.created = true;
+            group.fields = created[ordinal];
+            auto transport = groupInput(caller, actual, definition, group, {});
+            if (succeeded(transport)) {
+              input.shape = Shape::Created;
+              input.input = std::move(*transport);
+            }
           }
-          auto packed =
-              wholeStruct(actual, caller, {}, input.named, input.reads);
-          input.whole = input.leaves.size() == group.count && succeeded(packed);
-          whole[ordinal] &= input.whole;
+          if (input.shape == Shape::None && !wholeFields[ordinal].empty()) {
+            group.created = false;
+            group.fields = wholeFields[ordinal];
+            auto transport = groupInput(caller, actual, definition, group, {});
+            if (succeeded(transport)) {
+              input.shape = Shape::Whole;
+              input.input = std::move(*transport);
+            }
+          }
+          if (first[ordinal]) {
+            shape[ordinal] = input.shape;
+            first[ordinal] = false;
+          }
+          same[ordinal] &= input.shape == shape[ordinal];
         }
       }
-    for (auto [ordinal, group] : llvm::enumerate(candidates))
-      if (whole[ordinal])
-        packedGroups[index].push_back(group);
+    for (auto [ordinal, group] : llvm::enumerate(candidates)) {
+      packed[ordinal] = same[ordinal] && shape[ordinal] != Shape::None;
+      if (!packed[ordinal])
+        continue;
+      group.created = shape[ordinal] == Shape::Created;
+      group.fields = group.created ? created[ordinal] : wholeFields[ordinal];
+      packedGroups[index].push_back(std::move(group));
+    }
     if (packedGroups[index].empty())
       continue;
     for (auto [callerIndex, caller] : llvm::enumerate(program.definitions)) {
@@ -175,9 +286,9 @@ void BehavioralEmitter::planPackedInputs() {
           continue;
         auto &edges = dependencies[call];
         for (auto [ordinal, group] : llvm::enumerate(candidates)) {
-          if (!whole[ordinal])
+          if (!packed[ordinal])
             continue;
-          const auto &input = sites[callerIndex][call * count + ordinal];
+          const auto &input = sites[callerIndex][call * count + ordinal].input;
           for (unsigned leaf : input.leaves)
             llvm::erase_if(edges,
                            [leaf](unsigned edge) { return edge == leaf; });
@@ -208,14 +319,25 @@ LogicalResult BehavioralEmitter::declarePackedPreparation(
   };
   for (auto [position, input] :
        llvm::enumerate(definition.preparationInputs)) {
-    const auto &wire = definition.wires[input];
     const PackedGroup *group = groupAt(groups, position);
     if (!group) {
       argument(wireName(input));
       continue;
     }
-    argument("pyc_behavior::slice<" + std::to_string(wire.width) + ">(" +
-             packedInputName(*group) + ", " + std::to_string(wire.low) + ")");
+    if (position != group->first)
+      continue;
+    for (const GroupField &field : group->fields)
+      for (unsigned at = field.first; at < field.first + field.count; ++at) {
+        unsigned leaf = definition.preparationInputs[at];
+        const auto &wire = definition.wires[leaf];
+        if (!field.width) {
+          argument(wireName(leaf));
+          continue;
+        }
+        argument("pyc_behavior::slice<" + std::to_string(wire.width) + ">(" +
+                 packedFieldName(*group, field) + ", " +
+                 std::to_string(wire.low) + ")");
+      }
   }
   for (auto [ordinal, input] : llvm::enumerate(definition.inputAvailability))
     argument(inputAvailabilityName(input, ordinal));
@@ -229,18 +351,39 @@ LogicalResult BehavioralEmitter::declarePackedPreparation(
   return success();
 }
 
+void BehavioralEmitter::hoistWholeInputs(
+    raw_ostream &out, unsigned index, SmallVector<PreparationArgument> &args) {
+  // The caller's thread reads a whole input before its batch; a task only
+  // captures the local that holds it.
+  for (auto [position, argument] : llvm::enumerate(args)) {
+    if (!argument.whole)
+      continue;
+    auto local = "pyc_whole_" + std::to_string(index) + "_" +
+                 std::to_string(position);
+    out << "    const auto " << local << " = " << argument.value << ";\n";
+    argument.value = local;
+  }
+}
+
 LogicalResult BehavioralEmitter::emitClockedCall(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    unsigned index, StringRef instancePrefix, StringRef indent,
-    bool breakAfter) {
+    unsigned index, StringRef instancePrefix, StringRef indent, bool breakAfter,
+    const SmallVector<PreparationArgument> *arguments) {
   const auto &call = definition.clockedCalls[index];
   auto member = instanceName(call.receiver);
-  auto args = clockedArguments(definition, index, instancePrefix);
-  if (failed(member) || failed(args))
+  SmallVector<PreparationArgument> computed;
+  if (!arguments) {
+    auto args = clockedArguments(definition, index, instancePrefix);
+    if (failed(args))
+      return failure();
+    computed = std::move(*args);
+    arguments = &computed;
+  }
+  if (failed(member))
     return failure();
   out << indent << instancePrefix << *member << "."
       << preparationEntry(call.definition) << "(";
-  llvm::interleaveComma(*args, out, [&](const PreparationArgument &arg) {
+  llvm::interleaveComma(*arguments, out, [&](const PreparationArgument &arg) {
     out << arg.value;
   });
   out << ");";
@@ -294,12 +437,12 @@ FailureOr<SmallVector<PreparationArgument>> BehavioralEmitter::clockedArguments(
       if (!group) {
         push(wireName(*leaf), child.wires[input].width);
       } else if (position == group->first) {
-        SmallVector<unsigned> named, reads;
-        auto whole =
-            wholeStruct(actual, definition, instancePrefix, named, reads);
-        if (failed(whole))
+        auto transport =
+            groupInput(definition, actual, child, *group, instancePrefix);
+        if (failed(transport))
           return operation.emitOpError("packed preparation input is not whole");
-        push(std::move(*whole), group->width, true);
+        for (auto &field : transport->fields)
+          args.push_back(std::move(field));
       }
     }
   }

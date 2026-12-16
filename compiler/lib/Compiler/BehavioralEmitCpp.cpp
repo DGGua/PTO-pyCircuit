@@ -691,14 +691,28 @@ void groupSignature(raw_ostream &out, const gfir::StructuredDefinition &definiti
   out << ") const";
 }
 
+// One parameter of a packed group: a run of consecutive preparation leaves
+// that arrive as one packed Struct field, or one leaf that arrives as itself.
+struct GroupField {
+  unsigned first;
+  unsigned count;
+  // Ordinal of the field in the Struct.
+  unsigned index;
+  // Packed width of a Struct field; zero for a leaf passed as itself.
+  unsigned width;
+};
+
 // A run of consecutive preparation leaves of one Struct input that callers
-// pass as a single packed value.
+// pass packed.
 struct PackedGroup {
   BlockArgument argument;
   // First position and length in preparationInputs.
   unsigned first;
   unsigned count;
-  unsigned width;
+  // A caller that assembles the Struct from its fields sends each used field
+  // on its own instead of one image of the whole Struct.
+  bool created = false;
+  SmallVector<GroupField> fields;
 };
 
 const PackedGroup *groupAt(ArrayRef<PackedGroup> groups, unsigned position) {
@@ -708,8 +722,11 @@ const PackedGroup *groupAt(ArrayRef<PackedGroup> groups, unsigned position) {
   return found == groups.end() ? nullptr : found;
 }
 
-std::string packedInputName(const PackedGroup &group) {
-  return "pyc_arg_" + std::to_string(group.argument.getArgNumber());
+std::string packedFieldName(const PackedGroup &group, const GroupField &field) {
+  std::string name = "pyc_arg_" + std::to_string(group.argument.getArgNumber());
+  if (group.created)
+    name += "_" + std::to_string(field.index);
+  return name;
 }
 
 // One parameter of a child preparation entry at a call site.
@@ -748,10 +765,18 @@ void preparationSignature(raw_ostream &out,
       const PackedGroup *group = groupAt(groups, position);
       if (group && position != group->first)
         continue;
-      if (group)
-        parameter(carrier(group->width), packedInputName(*group));
-      else
+      if (!group) {
         parameter(graphType(definition.wires[input], tables), wireName(input));
+        continue;
+      }
+      for (const GroupField &field : group->fields) {
+        unsigned leaf = definition.preparationInputs[field.first];
+        if (!field.width) {
+          parameter(graphType(definition.wires[leaf], tables), wireName(leaf));
+          continue;
+        }
+        parameter(carrier(field.width), packedFieldName(*group, field));
+      }
     }
   }
   for (auto [ordinal, input] : llvm::enumerate(definition.inputAvailability))
@@ -866,7 +891,22 @@ private:
       Value value, const gfir::StructuredDefinition &definition,
       StringRef instancePrefix, SmallVectorImpl<unsigned> &named,
       SmallVectorImpl<unsigned> &reads);
+  // One caller's parameters for a packed group.
+  struct GroupInput {
+    SmallVector<PreparationArgument> fields;
+    // Caller leaves of the group members, leaves read by name and wires read.
+    SmallVector<unsigned> leaves, named, reads;
+  };
+  FailureOr<SmallVector<GroupField>> planGroupFields(
+      const gfir::StructuredDefinition &definition,
+      const PackedGroup &group) const;
+  FailureOr<GroupInput> groupInput(
+      const gfir::StructuredDefinition &caller, Value actual,
+      const gfir::StructuredDefinition &child, const PackedGroup &group,
+      StringRef instancePrefix);
   void planPackedInputs();
+  void hoistWholeInputs(raw_ostream &out, unsigned index,
+                        SmallVector<PreparationArgument> &args);
   LogicalResult declarePackedPreparation(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
       unsigned index);
@@ -980,11 +1020,11 @@ private:
       const gfir::StructuredDefinition &definition,
       ArrayRef<gfir::StructuredAvailabilitySource> sources,
       StringRef instancePrefix = {});
-  LogicalResult emitClockedCall(raw_ostream &out,
-                                const gfir::StructuredDefinition &definition,
-                                unsigned index, StringRef instancePrefix,
-                                StringRef indent = "    ",
-                                bool breakAfter = false);
+  LogicalResult emitClockedCall(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      unsigned index, StringRef instancePrefix, StringRef indent = "    ",
+      bool breakAfter = false,
+      const SmallVector<PreparationArgument> *arguments = nullptr);
   FailureOr<SmallVector<PreparationArgument>>
   clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
                    StringRef instancePrefix);
