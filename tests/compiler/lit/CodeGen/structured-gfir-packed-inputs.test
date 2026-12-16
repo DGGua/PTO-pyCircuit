@@ -1,0 +1,23 @@
+# A Struct input that every caller passes whole reaches its child preparation
+# from a FIFO view, from a child's whole output, and through a StructCreate
+# around either of them. One whole output is gated, so its consumer also
+# receives the field availability after the packed parameter. A queue head is
+# readable on the edge after its offer and while it is taken; a child reads
+# what its producer committed before.
+# RUN: %pycircuit_opt %inputs/structured-gfir-packed-inputs.mlir --gfir-verify -o %t.gfir
+# RUN: %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.json
+# RUN: %python %inputs/unpack_bundle.py %t.json %t.cpp
+# RUN: %FileCheck --input-file=%t.cpp/sources/packed.cpp --implicit-check-not='slice<{{[0-9]+}}>(pyc_behavior::pack(pyc_child_queue.data())' %s
+# RUN: %python %inputs/structured-gfir-parallel-probe.py %t.cpp threshold-only
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.cpp %inputs/structured-gfir-packed-inputs.cpp @%t.cpp/sources.rsp "$RTLIB" -o %t.exe
+# RUN: %t.exe 1
+# RUN: %t.exe 2
+# RUN: PYC_PARALLEL_DEPTH=1 %pycircuit_emit %t.gfir --input-stage gfir --target cpp > %t.depth.json
+# RUN: %python %inputs/unpack_bundle.py %t.depth.json %t.depth.cpp
+# RUN: %FileCheck --input-file=%t.depth.cpp/sources/packed.cpp --implicit-check-not='slice<{{[0-9]+}}>(pyc_behavior::pack(pyc_child_queue.data())' %s
+# RUN: RTLIB="$(dirname %pycircuit_emit)/../runtime/libpyc6_runtime.a"; if test ! -f "$RTLIB"; then RTLIB="$(dirname %pycircuit_emit)/../lib/libpyc6_runtime.a"; fi; test -f "$RTLIB"; %cxx -std=c++20 -pthread -I%include -I%t.depth.cpp %inputs/structured-gfir-packed-inputs.cpp @%t.depth.cpp/sources.rsp "$RTLIB" -o %t.depth.exe
+# RUN: %t.depth.exe 1
+# RUN: PYC_WORKERS=2 PYC_PAR_MIN_US=0.001 %t.depth.exe 2
+
+# The parent still reads the queue's data view, but never slices it per field.
+# CHECK: pyc_child_queue.data()
