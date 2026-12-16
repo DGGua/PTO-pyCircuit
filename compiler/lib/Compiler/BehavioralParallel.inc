@@ -178,19 +178,20 @@ LogicalResult BehavioralEmitter::emitAdaptiveBatch(
     const AdaptiveBatch &batch, StringRef instancePrefix,
     const llvm::BitVector &declared) {
   emittedAdaptiveBatch = true;
-  // The serial arm keeps the per-field calls. Whole inputs are read into
-  // locals only on the parallel arm, on this thread before the batch, so a
-  // task captures nothing but those locals.
+  // The serial arm keeps the per-field calls, each right after the leaves
+  // it reads. Whole inputs are read into locals only on the parallel arm,
+  // on this thread before the batch, so a task captures nothing but those
+  // locals.
   out << "    if (pyc_bpar::serial()) {\n";
-  if (failed(emitReplacedLeaves(out, definition, batch.calls, declared,
-                                instancePrefix, "      ")))
-    return failure();
   auto testLoad =
       "      pyc_bpar::testLoad(" + std::to_string(batch.id) + "); ";
+  llvm::BitVector emitted(definition.wires.size());
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     auto call = clockedArguments(definition, index, instancePrefix, false);
     if (failed(call) ||
+        failed(emitReplacedLeaves(out, definition, {node}, declared,
+                                  instancePrefix, "      ", &emitted)) ||
         failed(emitClockedCall(out, definition, index, instancePrefix,
                                testLoad, false, *call)))
       return failure();

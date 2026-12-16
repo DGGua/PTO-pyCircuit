@@ -524,13 +524,14 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     out << "pyc_behavior::workItem(pyc_task_" << node - definition.firstClockedCallNode() << ')';
   });
   out << "};\n      pyc_executor->run(pyc_tasks);\n    } else {\n";
-  if (failed(emitReplacedLeaves(out, definition, batch.calls, declared, {},
-                                "      ")))
-    return failure();
+  // Each serial call follows the leaves it reads.
+  llvm::BitVector emitted(definition.wires.size());
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     auto call = clockedArguments(definition, index, {}, false);
     if (failed(call) ||
+        failed(emitReplacedLeaves(out, definition, {node}, declared, {},
+                                  "      ", &emitted)) ||
         failed(emitClockedCall(out, definition, index, {}, "    ", false,
                                *call)))
       return failure();
