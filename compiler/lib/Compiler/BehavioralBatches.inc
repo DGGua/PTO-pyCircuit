@@ -441,7 +441,7 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
 LogicalResult BehavioralEmitter::emitPreparationBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     const PreparationBatch &batch, unsigned ordinal,
-    const llvm::BitVector &declared) {
+    const llvm::BitVector &emitted) {
   const auto id = std::to_string(ordinal);
   emittedBatch = true;
   SmallVector<std::string> flags{"pyc_dispatch_" + id};
@@ -523,13 +523,13 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
     out << "pyc_behavior::workItem(pyc_task_" << node - definition.firstClockedCallNode() << ')';
   });
   out << "};\n      pyc_executor->run(pyc_tasks);\n    } else {\n";
-  llvm::BitVector emitted(definition.wires.size());
+  llvm::BitVector ready = emitted;
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     auto call = clockedArguments(definition, index, {}, false);
     if (failed(call) ||
-        failed(emitReplacedLeaves(out, definition, {node}, declared, {},
-                                  "      ", &emitted)) ||
+        failed(emitReplacedLeaves(out, definition, {node}, ready, {},
+                                  "      ")) ||
         failed(emitClockedCall(out, definition, index, {}, "    ", false,
                                *call)))
       return failure();

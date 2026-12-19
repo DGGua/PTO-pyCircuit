@@ -762,7 +762,6 @@ LogicalResult BehavioralEmitter::emitWires(
                           ? scheduleRuleCaptures(definition, outputs, needed, callOwners)
                           : RuleCaptureSchedule{};
   SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
-  llvm::BitVector replacedEmitted(definition.wires.size());
   llvm::BitVector declared = needed;
   if (!ruleCaptures.owners.empty())
     for (unsigned wire = 0; wire < definition.wires.size(); ++wire)
@@ -851,7 +850,7 @@ LogicalResult BehavioralEmitter::emitWires(
           index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
         const auto &batch = (*adaptivePlan)[adaptiveOrdinal];
         if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix,
-                                     declared)))
+                                     emitted)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -864,7 +863,7 @@ LogicalResult BehavioralEmitter::emitWires(
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
         if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal,
-                                        declared)))
+                                        emitted)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -876,9 +875,8 @@ LogicalResult BehavioralEmitter::emitWires(
         auto arguments =
             clockedArguments(definition, call, instancePrefix, false);
         if (failed(arguments) ||
-            failed(emitReplacedLeaves(out, definition, {index}, declared,
-                                      instancePrefix, "    ",
-                                      &replacedEmitted)) ||
+            failed(emitReplacedLeaves(out, definition, {index}, emitted,
+                                      instancePrefix, "    ")) ||
             failed(emitClockedCall(out, definition, call, instancePrefix, "    ",
                                    false, *arguments)))
           return failure();
