@@ -176,20 +176,20 @@ void BehavioralEmitter::planAdaptiveBatches(unsigned module,
 LogicalResult BehavioralEmitter::emitAdaptiveBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     const AdaptiveBatch &batch, StringRef instancePrefix,
-    const llvm::BitVector &declared) {
+    const llvm::BitVector &emitted) {
   emittedAdaptiveBatch = true;
   emittedBatch = true;
   emittedParallel = true;
   out << "    if (pyc_bpar::serial()) {\n";
   auto testLoad =
       "      pyc_bpar::testLoad(" + std::to_string(batch.id) + "); ";
-  llvm::BitVector emitted(definition.wires.size());
+  llvm::BitVector ready = emitted;
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     auto call = clockedArguments(definition, index, instancePrefix, false);
     if (failed(call) ||
-        failed(emitReplacedLeaves(out, definition, {node}, declared,
-                                  instancePrefix, "      ", &emitted)) ||
+        failed(emitReplacedLeaves(out, definition, {node}, ready,
+                                  instancePrefix, "      ")) ||
         failed(emitClockedCall(out, definition, index, instancePrefix,
                                testLoad, false, *call)))
       return failure();

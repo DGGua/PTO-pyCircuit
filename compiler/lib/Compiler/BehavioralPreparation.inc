@@ -441,16 +441,26 @@ FailureOr<std::string> BehavioralEmitter::sharedLeaf(
 
 LogicalResult BehavioralEmitter::emitReplacedLeaves(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    ArrayRef<unsigned> calls, const llvm::BitVector &declared,
-    StringRef instancePrefix, StringRef indent, llvm::BitVector *emitted) {
-  llvm::BitVector replaced = replacedLeaves(definition, calls, declared);
-  if (emitted)
-    for (unsigned at : replaced.set_bits())
-      if (emitted->test(at))
-        replaced.reset(at);
+    ArrayRef<unsigned> calls, llvm::BitVector &emitted,
+    StringRef instancePrefix, StringRef indent) {
+  const unsigned wires = definition.wires.size();
+  llvm::BitVector replaced(wires);
+  SmallVector<unsigned> pending;
+  for (unsigned node : calls)
+    pending.append(definition.dependencies(node).begin(),
+                   definition.dependencies(node).end());
+  while (!pending.empty()) {
+    unsigned at = pending.pop_back_val();
+    if (at >= wires || replaced.test(at) || emitted.test(at) ||
+        isa<BlockArgument>(definition.wires[at].endpoint.value))
+      continue;
+    replaced.set(at);
+    pending.append(definition.wires[at].dependencies.begin(),
+                   definition.wires[at].dependencies.end());
+  }
   auto outer = sharedSources;
   for (unsigned at : definition.order) {
-    if (at >= definition.wires.size() || !replaced.test(at))
+    if (at >= wires || !replaced.test(at))
       continue;
     const auto &wire = definition.wires[at];
     auto value = expression(wire, definition, instancePrefix);
@@ -464,8 +474,8 @@ LogicalResult BehavioralEmitter::emitReplacedLeaves(
         << wireName(at) << " = " << *value << ";\n";
   }
   sharedSources = std::move(outer);
-  if (emitted)
-    *emitted |= replaced;
+  for (unsigned at : replaced.set_bits())
+    emitted.set(at);
   return success();
 }
 

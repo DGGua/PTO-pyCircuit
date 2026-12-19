@@ -958,9 +958,8 @@ private:
                         StringRef indent);
   LogicalResult emitReplacedLeaves(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
-      ArrayRef<unsigned> calls, const llvm::BitVector &declared,
-      StringRef instancePrefix, StringRef indent,
-      llvm::BitVector *emitted = nullptr);
+      ArrayRef<unsigned> calls, llvm::BitVector &emitted,
+      StringRef instancePrefix, StringRef indent);
   bool wireBorrowed(unsigned index,
                     const gfir::StructuredDefinition &definition,
                     StringRef instancePrefix, bool groupSelects) const;
@@ -1104,7 +1103,7 @@ private:
   LogicalResult emitPreparationBatch(
       raw_ostream &out, const gfir::StructuredDefinition &definition,
       const PreparationBatch &batch, unsigned ordinal,
-      const llvm::BitVector &declared);
+      const llvm::BitVector &emitted);
   LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
   void planParallelLevels();
   void planAdaptiveBatches(unsigned module, const llvm::BitVector &needed,
@@ -1113,7 +1112,7 @@ private:
                                   const gfir::StructuredDefinition &definition,
                                   const AdaptiveBatch &batch,
                                   StringRef instancePrefix,
-                                  const llvm::BitVector &declared);
+                                  const llvm::BitVector &emitted);
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
