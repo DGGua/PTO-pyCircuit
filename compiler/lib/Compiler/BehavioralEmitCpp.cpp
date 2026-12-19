@@ -218,20 +218,31 @@ std::string bitWords(const llvm::APInt &plane) {
          join(words, ", ") + "}";
 }
 
-std::string constant4(StringRef pattern) {
+struct Literal {
+  llvm::APInt value, known, z;
+};
+
+Literal literal(StringRef pattern) {
   unsigned width = pattern.size();
-  llvm::APInt value(width, 0), known(width, 0), z(width, 0);
+  Literal result{llvm::APInt(width, 0), llvm::APInt(width, 0),
+                  llvm::APInt(width, 0)};
   for (auto [index, symbol] : llvm::enumerate(pattern)) {
     unsigned bit = width - 1 - index;
     if (symbol == '0' || symbol == '1')
-      known.setBit(bit);
+      result.known.setBit(bit);
     if (symbol == '1')
-      value.setBit(bit);
+      result.value.setBit(bit);
     if (symbol == 'z')
-      z.setBit(bit);
+      result.z.setBit(bit);
   }
-  return carrier(width) + "::fromMasks(" + bitWords(value) + ", " +
-         bitWords(known) + ", " + bitWords(z) + ")";
+  return result;
+}
+
+std::string constant4(StringRef pattern) {
+  auto image = literal(pattern);
+  return carrier(pattern.size()) + "::fromMasks(" + bitWords(image.value) +
+                 ", " + bitWords(image.known) + ", " + bitWords(image.z) +
+                 ")";
 }
 
 FailureOr<llvm::APSInt> integer(Attribute expression,
@@ -299,15 +310,17 @@ void signature(raw_ostream &out, const gfir::StructuredDefinition &definition,
   out << ") const";
 }
 
-llvm::BitVector wireClosure(const gfir::StructuredDefinition &definition,
-                            ArrayRef<unsigned> outputs,
-                            llvm::function_ref<bool(unsigned, unsigned)> skip = {}) {
+llvm::BitVector wireClosure(
+    const gfir::StructuredDefinition &definition, ArrayRef<unsigned> outputs,
+    llvm::function_ref<bool(unsigned, unsigned)> skip = {},
+    llvm::function_ref<ArrayRef<unsigned>(unsigned)> dependencies = {}) {
   llvm::BitVector needed(definition.order.size());
   for (unsigned output : outputs)
     needed.set(output);
   for (unsigned index : llvm::reverse(definition.order))
     if (needed.test(index))
-      for (unsigned input : definition.dependencies(index))
+      for (unsigned input : dependencies ? dependencies(index)
+                                    : definition.dependencies(index))
         if (!skip || !skip(index, input))
           needed.set(input);
   return needed;
@@ -689,12 +702,98 @@ void groupSignature(raw_ostream &out, const gfir::StructuredDefinition &definiti
   out << ") const";
 }
 
+struct GroupField {
+  unsigned first;
+  unsigned count;
+  unsigned index;
+  unsigned width;
+};
+
+struct PackedGroup {
+  BlockArgument argument;
+  unsigned first;
+  unsigned count;
+  bool created = false;
+  SmallVector<GroupField> fields;
+};
+
+const PackedGroup *groupAt(ArrayRef<PackedGroup> groups, unsigned position) {
+  auto found = llvm::find_if(groups, [&](const PackedGroup &group) {
+    return position >= group.first && position < group.first + group.count;
+  });
+  return found == groups.end() ? nullptr : found;
+}
+
+std::string packedFieldName(const PackedGroup &group, const GroupField &field) {
+  std::string name = "pyc_arg_" + std::to_string(group.argument.getArgNumber());
+  if (group.created)
+    name += "_" + std::to_string(field.index);
+  return name;
+}
+
+struct PreparationArgument {
+  std::string value;
+  unsigned width = 0;
+  bool whole = false;
+};
+
+std::optional<std::string> slicedRead(const gfir::StructuredWire &wire,
+                                      StringRef value) {
+  if (!(wire.fifoQuery || wire.memory || wire.state || wire.ruleResult ||
+        isa<BlockArgument>(wire.endpoint.value)))
+    return std::nullopt;
+  constexpr StringRef form = "pyc_behavior::slice<";
+  constexpr StringRef pack = ">(pyc_behavior::pack(";
+  auto open = value.find(pack);
+  auto close = value.rfind("), ");
+  if (!value.starts_with(form) || !value.ends_with(")") ||
+      open == StringRef::npos || close == StringRef::npos ||
+      close < open + pack.size())
+    return std::nullopt;
+  StringRef low = value.slice(close + 3, value.size() - 1);
+  if (llvm::any_of(low, [](char digit) { return !llvm::isDigit(digit); }))
+    return std::nullopt;
+  return value.substr(open + pack.size(), close - open - pack.size()).str();
+}
+
+bool sharedSource(const gfir::StructuredWire &wire) {
+  return wire.fifoQuery || wire.memory || wire.state || wire.ruleResult;
+}
+
+llvm::BitVector replacedLeaves(const gfir::StructuredDefinition &definition,
+                               ArrayRef<unsigned> calls,
+                               const llvm::BitVector &declared) {
+  const unsigned wires = definition.wires.size();
+  llvm::BitVector replaced(wires);
+  SmallVector<unsigned> pending;
+  for (unsigned node : calls)
+    for (unsigned dependency : definition.dependencies(node))
+      pending.push_back(dependency);
+  while (!pending.empty()) {
+    unsigned at = pending.pop_back_val();
+    if (at >= wires || replaced.test(at) || declared.test(at) ||
+        isa<BlockArgument>(definition.wires[at].endpoint.value))
+      continue;
+    replaced.set(at);
+    pending.append(definition.wires[at].dependencies.begin(),
+                   definition.wires[at].dependencies.end());
+  }
+  return replaced;
+}
+
+struct PreparationCall {
+  SmallVector<PreparationArgument> arguments;
+  bool packed = false;
+};
+
 void preparationSignature(raw_ostream &out,
                           const gfir::StructuredDefinition &definition,
                           const TableWireTypes &tables,
                           const WholeInput *whole,
-                          StringRef owner = {}) {
-  out << "void " << owner << "prepare(";
+                          StringRef owner = {},
+                          ArrayRef<PackedGroup> groups = {},
+                          StringRef name = "prepare") {
+  out << "void " << owner << name << "(";
   bool comma = !definition.explicitDomains;
   if (comma)
     out << "const pyc_behavior::Level &pyc_clock, "
@@ -705,11 +804,28 @@ void preparationSignature(raw_ostream &out,
     out << "const " << type << " &" << name;
     comma = true;
   };
-  if (whole)
+  if (whole) {
     parameter(whole->type, wholeInputName);
-  else
-    for (unsigned input : definition.preparationInputs)
-      parameter(graphType(definition.wires[input], tables), wireName(input));
+  } else {
+    for (auto [position, input] :
+         llvm::enumerate(definition.preparationInputs)) {
+      const PackedGroup *group = groupAt(groups, position);
+      if (group && position != group->first)
+        continue;
+      if (!group) {
+        parameter(graphType(definition.wires[input], tables), wireName(input));
+        continue;
+      }
+      for (const GroupField &field : group->fields) {
+        unsigned leaf = definition.preparationInputs[field.first];
+        if (!field.width) {
+          parameter(graphType(definition.wires[leaf], tables), wireName(leaf));
+          continue;
+        }
+        parameter(carrier(field.width), packedFieldName(*group, field));
+      }
+    }
+  }
   for (auto [ordinal, input] : llvm::enumerate(definition.inputAvailability))
     parameter("pyc_behavior::Level", inputAvailabilityName(input, ordinal));
   if (hasIncomingWrites(definition))
@@ -820,6 +936,48 @@ private:
   LogicalResult planWholeOutputs();
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
+  FailureOr<std::string> wholeStruct(
+      Value value, const gfir::StructuredDefinition &definition,
+      StringRef instancePrefix, SmallVectorImpl<unsigned> &named,
+      SmallVectorImpl<unsigned> &reads);
+  FailureOr<std::string> constantImage(
+      ac::StructCreateOp create, const gfir::StructuredDefinition &definition);
+  struct GroupInput {
+    SmallVector<PreparationArgument> fields;
+    SmallVector<unsigned> leaves, named, reads;
+  };
+  FailureOr<SmallVector<GroupField>> planGroupFields(
+      const gfir::StructuredDefinition &definition,
+      const PackedGroup &group) const;
+  FailureOr<GroupInput> groupInput(
+      const gfir::StructuredDefinition &caller, Value actual,
+      const gfir::StructuredDefinition &child, const PackedGroup &group,
+      StringRef instancePrefix);
+  void planPackedInputs();
+  void hoistWholeInputs(raw_ostream &out, unsigned index, PreparationCall &call,
+                        StringRef indent);
+  LogicalResult emitReplacedLeaves(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      ArrayRef<unsigned> calls, const llvm::BitVector &declared,
+      StringRef instancePrefix, StringRef indent,
+      llvm::BitVector *emitted = nullptr);
+  bool wireBorrowed(unsigned index,
+                    const gfir::StructuredDefinition &definition,
+                    StringRef instancePrefix, bool groupSelects) const;
+  FailureOr<std::string> sharedLeaf(raw_ostream &out, StringRef indent,
+                                    const gfir::StructuredWire &wire,
+                                    std::string value);
+  llvm::StringMap<unsigned> readUses;
+  llvm::StringMap<std::string> sharedSources;
+  unsigned nextSource = 0;
+  LogicalResult declarePackedPreparation(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      unsigned index);
+  ArrayRef<unsigned> preparationDependencies(
+      const gfir::StructuredDefinition &definition, unsigned node);
+  StringRef preparationEntry(unsigned definition) const {
+    return packedGroups[definition].empty() ? "prepare" : "preparePacked";
+  }
   LogicalResult planRecordStates();
   bool sharedRecordMirror(const gfir::StructuredDefinition &definition) const;
   void planNativeTables();
@@ -928,14 +1086,13 @@ private:
       const gfir::StructuredDefinition &definition,
       ArrayRef<gfir::StructuredAvailabilitySource> sources,
       StringRef instancePrefix = {});
-  LogicalResult emitClockedCall(raw_ostream &out,
-                                const gfir::StructuredDefinition &definition,
-                                unsigned index, StringRef instancePrefix,
-                                StringRef indent = "    ",
-                                bool breakAfter = false);
-  FailureOr<SmallVector<std::string>>
+  LogicalResult emitClockedCall(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      unsigned index, StringRef instancePrefix, StringRef indent,
+      bool breakAfter, const PreparationCall &call);
+  FailureOr<PreparationCall>
   clockedArguments(const gfir::StructuredDefinition &definition, unsigned index,
-                   StringRef instancePrefix);
+                   StringRef instancePrefix, bool packed);
   void planPrivatePreparation();
   PreparationWork estimatePreparationWork(unsigned module, const llvm::BitVector &needed);
   unsigned estimateMemoPreview(const gfir::StructuredDefinition &definition,
@@ -944,9 +1101,10 @@ private:
   bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
                                 unsigned index) const;
   PreparationSchedule planPreparationBatches(unsigned module, const llvm::BitVector &needed);
-  LogicalResult emitPreparationBatch(raw_ostream &out,
-                                     const gfir::StructuredDefinition &definition,
-                                     const PreparationBatch &batch, unsigned ordinal);
+  LogicalResult emitPreparationBatch(
+      raw_ostream &out, const gfir::StructuredDefinition &definition,
+      const PreparationBatch &batch, unsigned ordinal,
+      const llvm::BitVector &declared);
   LogicalResult emitBatchConfiguration(raw_ostream &out, unsigned module);
   void planParallelLevels();
   void planAdaptiveBatches(unsigned module, const llvm::BitVector &needed,
@@ -954,7 +1112,8 @@ private:
   LogicalResult emitAdaptiveBatch(raw_ostream &out,
                                   const gfir::StructuredDefinition &definition,
                                   const AdaptiveBatch &batch,
-                                  StringRef instancePrefix);
+                                  StringRef instancePrefix,
+                                  const llvm::BitVector &declared);
   LogicalResult emitTemporalWork(raw_ostream &out,
                                  unsigned definition);
   LogicalResult emitPreparation(raw_ostream &out, const gfir::StructuredDefinition &definition,
@@ -987,6 +1146,8 @@ private:
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
   SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
+  SmallVector<SmallVector<PackedGroup>> packedGroups;
+  SmallVector<SmallVector<SmallVector<unsigned>>> callDependencies;
   llvm::BitVector memoizedRules;
   llvm::DenseMap<Operation *, unsigned> bitRegionMemos;
   llvm::DenseMap<Operation *, SmallVector<std::string>> bitRegionMemoFields;
@@ -1002,6 +1163,9 @@ private:
   unsigned parallelDepth = 0;
   unsigned nextAdaptiveBatch = 0;
   bool emittedAdaptiveBatch = false;
+  bool serialBody = false;
+  bool emittedBatch = false;
+  bool emittedParallel = false;
   SmallVector<uint64_t> groupWorkRemaining;
   llvm::DenseMap<Operation *, RecordStateLayout> recordLayouts;
   llvm::DenseMap<Value, RecordCaptureLayout> recordCaptures;
@@ -1319,6 +1483,9 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     preparationSignature(out, definition, tableWireTypes, wholeInput(definition));
     out << ";\n  void reset() noexcept;\n  void discard() noexcept;\n"
            "  void commit() noexcept;\n";
+    if (!packedGroups[index].empty() &&
+        failed(declarePackedPreparation(out, definition, index)))
+      return failure();
   }
   if (configuresBatches.test(index))
     out << "  void configure_batches(gfsim::WorkExecutor *executor);\n";
@@ -1526,8 +1693,37 @@ LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
     preparationSignature(prepare, definition, tableWireTypes, wholeInput(definition),
                          moduleName(index) + "::");
     prepare << " {\n";
-    if (failed(emitTemporalWork(prepare, index)))
-      return failure();
+    if (definition.clockedCalls.size() < 2) {
+      if (failed(emitTemporalWork(prepare, index)))
+        return failure();
+    } else {
+      std::string text;
+      llvm::raw_string_ostream parallel(text);
+      emittedBatch = false;
+      emittedParallel = false;
+      if (failed(emitTemporalWork(parallel, index)))
+        return failure();
+      parallel.flush();
+      if (emittedBatch) {
+        std::string dispatch =
+            preparationBatches[index].empty() ? "" : "pyc_executor";
+        if (emittedParallel)
+          dispatch += dispatch.empty() ? "!pyc_bpar::serial()"
+                                       : " || !pyc_bpar::serial()";
+        prepare << "    if (" << dispatch << ") {\n"
+                   "      [&]() __attribute__((noinline)) {\n";
+        for (StringRef line : llvm::split(text, '\n'))
+          if (!line.empty())
+            prepare << "  " << line << "\n";
+        prepare << "      }();\n      return;\n    }\n";
+        serialBody = true;
+        if (failed(emitTemporalWork(prepare, index)))
+          return failure();
+        serialBody = false;
+      } else {
+        prepare << text;
+      }
+    }
     prepare << "}\n";
     if (failed(emitLifecycle(out, definition, moduleName(index),
                              memoizedRules.test(index), header)))
@@ -2056,6 +2252,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   groupWorkRemaining.resize(program.definitions.size());
   planNativeTables();
   planPrivatePreparation();
+  planPackedInputs();
   planPureWires();
   planStablePreparations();
   for (auto [index, definition] : llvm::enumerate(program.definitions))

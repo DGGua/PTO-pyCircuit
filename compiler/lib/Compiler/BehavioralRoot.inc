@@ -787,20 +787,40 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const auto &wide = wholeOutputs[program.rootIndex];
   llvm::SmallDenseSet<unsigned> declaredInputs;
   const auto *whole = wholeInput(definition);
+  const auto &groups = packedGroups[program.rootIndex];
   for (auto [index, output] : llvm::enumerate(definition.outputs))
     if (!preparesOutput(program.rootIndex, index) && !wide.contains(output.port.port))
       declaredInputs.insert(output.inputs.begin(), output.inputs.end());
-  if (!whole)
-    declaredInputs.insert(definition.preparationInputs.begin(), definition.preparationInputs.end());
+  for (auto [position, input] : llvm::enumerate(definition.preparationInputs))
+    if (!whole && !groupAt(groups, position))
+      declaredInputs.insert(input);
 
+  sharedSources.clear();
+  nextSource = 0;
+  readUses.clear();
+  for (auto [index, wire] : llvm::enumerate(definition.wires))
+    if (isa<BlockArgument>(wire.endpoint.value) &&
+        declaredInputs.contains(index) &&
+        !isa<ac::TableType>(wire.endpoint.value.getType()))
+      ++readUses
+          [inputs[cast<BlockArgument>(wire.endpoint.value).getArgNumber()]];
   for (auto [index, wire] : llvm::enumerate(definition.wires)) {
     if (!isa<BlockArgument>(wire.endpoint.value) ||
         !declaredInputs.contains(index))
       continue;
-    emitInput(work, "    ", index);
+    auto arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
+    const bool directTable = isa<ac::TableType>(wire.endpoint.value.getType());
+    auto value = directTable
+                      ? FailureOr<std::string>(graphLeaf(wire, inputs[arg]))
+                      : sharedLeaf(work, "    ", wire,
+                                   graphLeaf(wire, inputs[arg]));
+    if (failed(value))
+      return failure();
+    work << "    const auto " << (directTable ? "&" : "") << wireName(index)
+           << " = " << *value << ";\n";
   }
   if (isClocked(definition)) {
-    work << "    pyc_body.prepare(";
+    work << "    pyc_body." << preparationEntry(program.rootIndex) << "(";
     bool comma = !definition.explicitDomains;
     if (comma)
       work << clock << ", pyc_reset";
@@ -810,11 +830,18 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       work << value;
       comma = true;
     };
-    if (whole)
+    if (whole) {
       inputArgument(inputs[whole->argument.getArgNumber()]);
-    else
-      for (unsigned input : definition.preparationInputs)
-        inputArgument(wireName(input));
+    } else {
+      for (auto [position, input] :
+           llvm::enumerate(definition.preparationInputs)) {
+        const PackedGroup *group = groupAt(groups, position);
+        if (!group)
+          inputArgument(wireName(input));
+        else if (position == group->first)
+          inputArgument(pack(inputs[group->argument.getArgNumber()]));
+      }
+    }
     for (const auto &input : definition.inputAvailability)
       inputArgument(levelName.str() + "(true)");
     if (hasIncomingWrites(definition))
