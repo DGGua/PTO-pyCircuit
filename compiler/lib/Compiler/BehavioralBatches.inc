@@ -382,7 +382,8 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
         independent &= !isa<ac::TableType>(wire.type);
         coordinatorWords += wire.width <= 64 ? 2 * 3 : 2;
       }
-      SmallVector<unsigned> dependencies(call.dependencies);
+      SmallVector<unsigned> dependencies(
+          preparationDependencies(definition, node));
       auto operation = call.operation;
       for (const auto &input : child.inputAvailability) {
         coordinatorWords += 2 * 3;
@@ -439,8 +440,10 @@ PreparationSchedule BehavioralEmitter::planPreparationBatches(
 
 LogicalResult BehavioralEmitter::emitPreparationBatch(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
-    const PreparationBatch &batch, unsigned ordinal) {
+    const PreparationBatch &batch, unsigned ordinal,
+    const llvm::BitVector &emitted) {
   const auto id = std::to_string(ordinal);
+  emittedBatch = true;
   SmallVector<std::string> flags{"pyc_dispatch_" + id};
   SmallVector<std::string> conditions{flags.front()};
   if (batch.edgeDomains) {
@@ -482,34 +485,55 @@ LogicalResult BehavioralEmitter::emitPreparationBatch(
   if (flags.size() != 1)
     out << " && (" << join(conditions, " || ") << ')';
   out << ") {\n";
+  llvm::DenseMap<unsigned, PreparationCall> arguments;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto call = clockedArguments(definition, index, {}, true);
+    if (failed(call))
+      return failure();
+    hoistWholeInputs(out, index, *call, "      ");
+    arguments.try_emplace(index, std::move(*call));
+  }
   for (unsigned node : batch.calls) {
     unsigned index = node - definition.firstClockedCallNode();
     const auto &call = definition.clockedCalls[index];
-    const auto &child = program.definitions[call.definition];
     auto member = instanceName(call.receiver);
-    auto args = clockedArguments(definition, index, {});
-    if (failed(member) || failed(args))
+    if (failed(member))
       return failure();
+    const auto &prepared = arguments.at(index);
+    const auto &args = prepared.arguments;
     auto task = "pyc_task_" + std::to_string(index);
-    out << "      auto " << task << " = [this";
     SmallVector<std::string> frozen;
-    for (auto [position, expression] : llvm::enumerate(*args)) {
-      bool borrow = position >= 2 && position - 2 < child.preparationInputs.size() &&
-                    child.wires[child.preparationInputs[position - 2]].width > 64;
-      auto name = "pyc_arg_" + std::to_string(position);
-      out << ", " << (borrow ? "&" : "") << name << " = " << expression;
-      frozen.push_back(std::move(name));
+    for (auto [position, argument] : llvm::enumerate(args)) {
+      auto borrow = std::string(argument.width > 64 ? "&" : "");
+      frozen.push_back(borrow + "pyc_arg_" + std::to_string(position) +
+                       " = " + argument.value);
     }
-    out << "] { " << *member << ".prepare(" << join(frozen, ", ") << "); };\n";
+    out << "      auto " << task << " = [this, " << join(frozen, ", ") << "] { "
+        << *member << "."
+        << (prepared.packed ? "preparePacked" : "prepare") << "(";
+    llvm::interleaveComma(llvm::seq<unsigned>(0, args.size()), out,
+                          [&](unsigned position) {
+                            out << "pyc_arg_" << position;
+                          });
+    out << "); };\n";
   }
   out << "      const gfsim::WorkItem pyc_tasks[] = {";
   llvm::interleaveComma(batch.calls, out, [&](unsigned node) {
     out << "pyc_behavior::workItem(pyc_task_" << node - definition.firstClockedCallNode() << ')';
   });
   out << "};\n      pyc_executor->run(pyc_tasks);\n    } else {\n";
-  for (unsigned node : batch.calls)
-    if (failed(emitClockedCall(out, definition, node - definition.firstClockedCallNode(), {})))
+  llvm::BitVector ready = emitted;
+  for (unsigned node : batch.calls) {
+    unsigned index = node - definition.firstClockedCallNode();
+    auto call = clockedArguments(definition, index, {}, false);
+    if (failed(call) ||
+        failed(emitReplacedLeaves(out, definition, {node}, ready, {},
+                                  "      ")) ||
+        failed(emitClockedCall(out, definition, index, {}, "    ", false,
+                               *call)))
       return failure();
+  }
   out << "    }\n";
   return success();
 }

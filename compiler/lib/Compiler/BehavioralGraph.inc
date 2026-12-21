@@ -698,6 +698,9 @@ LogicalResult BehavioralEmitter::emitWires(
     const llvm::DenseMap<unsigned, std::string> *windowReads) {
   const bool useWindow = !windowReads && hasFifoReplay(definition);
   llvm::DenseMap<unsigned, unsigned> packedLookups;
+  auto dependencies = [&](unsigned node) {
+    return preparationDependencies(definition, node);
+  };
   auto needed = wireClosure(definition, outputs, [&](unsigned index, unsigned input) {
     if (index >= definition.wires.size() || input >= definition.wires.size() ||
         !isa<ac::TableType>(definition.wires[input].type))
@@ -713,12 +716,14 @@ LogicalResult BehavioralEmitter::emitWires(
       return true;
     }
     return false;
-  });
+  }, dependencies);
   ArrayRef<unsigned> order = definition.order;
   PreparationSchedule parallel;
   const SmallVector<AdaptiveBatch> *adaptivePlan = nullptr;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
+  }
+  if (preparingModule && !serialBody) {
     const auto level = parallelLevels.find(*preparingModule);
     if (parallelDepth != 0 && level != parallelLevels.end() &&
         level->second < parallelDepth) {
@@ -757,6 +762,36 @@ LogicalResult BehavioralEmitter::emitWires(
                           ? scheduleRuleCaptures(definition, outputs, needed, callOwners)
                           : RuleCaptureSchedule{};
   SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
+  llvm::BitVector declared = needed;
+  if (!ruleCaptures.owners.empty())
+    for (unsigned wire = 0; wire < definition.wires.size(); ++wire)
+      if (ruleCaptures.owners[wire] < sharedCapture)
+        declared.reset(wire);
+  sharedSources.clear();
+  nextSource = 0;
+  readUses.clear();
+  if (!windowReads) {
+    llvm::BitVector leaves = needed;
+    if (!serialBody) {
+      SmallVector<unsigned> calls;
+      for (unsigned node : definition.order)
+        if (needed.test(node) && node >= definition.firstClockedCallNode())
+          calls.push_back(node);
+      leaves |= replacedLeaves(definition, calls, declared);
+    }
+    for (unsigned at : definition.order) {
+      if (at >= definition.wires.size() || !leaves.test(at) ||
+          (!ruleCaptures.owners.empty() &&
+           ruleCaptures.owners[at] < sharedCapture))
+        continue;
+      const auto &wire = definition.wires[at];
+      if (isa<BlockArgument>(wire.endpoint.value) || !sharedSource(wire))
+        continue;
+      auto value = expression(wire, definition, instancePrefix);
+      if (auto read = slicedRead(wire, failed(value) ? "" : *value))
+        ++readUses[*read];
+    }
+  }
   SelectSchedule selectSchedule;
   if (groupSelects)
     selectSchedule = planSelects(definition, needed);
@@ -814,7 +849,8 @@ LogicalResult BehavioralEmitter::emitWires(
       if (adaptivePlan && adaptiveOrdinal < adaptivePlan->size() &&
           index == (*adaptivePlan)[adaptiveOrdinal].calls.front()) {
         const auto &batch = (*adaptivePlan)[adaptiveOrdinal];
-        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix)))
+        if (failed(emitAdaptiveBatch(out, definition, batch, instancePrefix,
+                                     emitted)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -826,7 +862,8 @@ LogicalResult BehavioralEmitter::emitWires(
       if (batchOrdinal < parallel.batches.size() &&
           index == parallel.batches[batchOrdinal].calls.front()) {
         const auto &batch = parallel.batches[batchOrdinal];
-        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal)))
+        if (failed(emitPreparationBatch(out, definition, batch, batchOrdinal,
+                                        emitted)))
           return failure();
         for (unsigned call : batch.calls)
           emitted.set(call);
@@ -834,8 +871,14 @@ LogicalResult BehavioralEmitter::emitWires(
       } else {
         if (schedule)
           schedule->push_back({index, std::nullopt});
-        if (failed(emitClockedCall(out, definition,
-                                   index - definition.firstClockedCallNode(), instancePrefix)))
+        unsigned call = index - definition.firstClockedCallNode();
+        auto arguments =
+            clockedArguments(definition, call, instancePrefix, false);
+        if (failed(arguments) ||
+            failed(emitReplacedLeaves(out, definition, {index}, emitted,
+                                      instancePrefix, "    ")) ||
+            failed(emitClockedCall(out, definition, call, instancePrefix, "    ",
+                                   false, *arguments)))
           return failure();
         emitted.set(index);
       }
@@ -890,17 +933,11 @@ LogicalResult BehavioralEmitter::emitWires(
                                                          : &definition.wires[lookup->second]);
     if (failed(value))
       return failure();
-    // A direct Table read refers to committed storage for this evaluation.
-    // Prepared results and public ports still take their own snapshots.
-    const bool committedTable =
-        wire.state && isa<ac::TableType>(wire.type) &&
-        isa<ac::TableType>(wire.endpoint.value.getType());
     const bool borrow =
-        committedTable || recordField(definition, wire, instancePrefix).has_value() ||
-        (groupSelects && forwardedBits(definition, index).has_value()) ||
-        (isa<ac::TableType>(wire.type) &&
-         isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
-             wire.endpoint.value.getDefiningOp()));
+        wireBorrowed(index, definition, instancePrefix, groupSelects);
+    value = sharedLeaf(out, "    ", wire, std::move(*value));
+    if (failed(value))
+      return failure();
     if (owner < sharedCapture) {
       llvm::raw_string_ostream body(deferredBodies[owner]);
       body << "      const auto " << (borrow ? "&" : "") << wireName(index)
@@ -957,7 +994,7 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     emitted.set(index);
   }
-  if (preparingModule)
+  if (preparingModule && !serialBody)
     preparationBatches[*preparingModule] = std::move(parallel.batches);
   return success();
 }
